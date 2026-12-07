@@ -1,5 +1,6 @@
 package com.cfst.app.speedtest
 
+import com.cfst.app.edgenode.EdgeNodeReporter
 import com.cfst.app.model.SpeedTestResult
 import com.cfst.app.utils.IpRangeParser
 import kotlinx.coroutines.Dispatchers
@@ -374,7 +375,7 @@ class SpeedTestEngine {
                 continue
             }
 
-            if (!testedIps.add(ip)) {
+            if (EdgeNodeReporter.isBlockedIpOrSlash24(ip) || !testedIps.add(ip)) {
                 duplicateAttempts++
                 continue
             }

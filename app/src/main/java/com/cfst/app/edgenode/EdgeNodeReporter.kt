@@ -3,6 +3,7 @@ package com.cfst.app.edgenode
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.telephony.TelephonyManager
 import com.cfst.app.model.SpeedTestResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -57,6 +58,40 @@ object EdgeNodeReporter {
     private const val DEFAULT_XH = "/xhttp"
 
     private val DE_COLOS = setOf("FRA", "AMS", "LHR", "CDG", "MAD", "MXP", "ZRH", "WAW", "ARN", "VIE")
+
+    @Volatile
+    private var cachedBlockedIps: Set<String> = emptySet()
+
+    @Volatile
+    private var cachedBlockedSlash24Prefixes: Set<String> = emptySet()
+
+    fun ipToSlash24Prefix(ip: String): String {
+        if (ip.isBlank() || ip.contains(":")) return ""
+        val parts = ip.trim().split(".")
+        return if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}" else ""
+    }
+
+    fun updateBlockedCache(blockedIps: Collection<String>, blockedSlash24: Collection<String>) {
+        val ipSet = blockedIps.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val pSet = LinkedHashSet<String>()
+        blockedSlash24.forEach { raw ->
+            val clean = raw.trim().substringBefore("/")
+            val parts = clean.split(".")
+            if (parts.size >= 3) pSet.add("${parts[0]}.${parts[1]}.${parts[2]}")
+        }
+        ipSet.forEach { bip ->
+            val p = ipToSlash24Prefix(bip)
+            if (p.isNotEmpty()) pSet.add(p)
+        }
+        cachedBlockedIps = ipSet
+        cachedBlockedSlash24Prefixes = pSet
+    }
+
+    fun isBlockedIpOrSlash24(ip: String): Boolean {
+        if (ip in cachedBlockedIps) return true
+        val prefix = ipToSlash24Prefix(ip)
+        return prefix.isNotEmpty() && prefix in cachedBlockedSlash24Prefixes
+    }
 
     data class Config(
         val reportBase: String = DEFAULT_REPORT_BASE,
@@ -178,6 +213,53 @@ object EdgeNodeReporter {
         }
     }
 
+    fun classifyIspText(rawText: String, countryCode: String = ""): String {
+        val cc = countryCode.trim().uppercase(Locale.US)
+        if (cc.isNotEmpty() && cc != "CN" && cc != "中国") return "UNKNOWN"
+        val low = rawText.lowercase(Locale.US)
+        return when {
+            listOf("电信", "chinanet", "china telecom", "chinatelecom", "as4134", "as4809", "ctcc").any { it in low } -> "CT"
+            listOf("联通", "china unicom", "unicom", "cncgroup", "as4837", "as9929", "cucc").any { it in low } -> "CU"
+            listOf("移动", "铁通", "china mobile", "cmcc", "tietong", "as9808", "as56040").any { it in low } -> "CM"
+            else -> "UNKNOWN"
+        }
+    }
+
+    fun detectIsp(context: Context): String {
+        // 1. 蜂窝网络直接通过 SIM 卡 MCC/MNC 零开销识别
+        try {
+            if (detectNetworkType(context) == "5g_cellular") {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                val op = tm?.simOperator?.trim().orEmpty()
+                when (op) {
+                    "46003", "46005", "46011" -> return "CT"
+                    "46001", "46006", "46009" -> return "CU"
+                    "46000", "46002", "46004", "46007", "46008" -> return "CM"
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 2. Wi-Fi 或未命中 SIM 时直连国内纯 JSON 接口
+        return try {
+            val url = URL("https://myip.ipip.net/json")
+            val conn = url.openConnection() as HttpURLConnection
+            conn.connectTimeout = 3000
+            conn.readTimeout = 3000
+            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.2")
+            val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).readText()
+            val loc = JSONObject(body).optJSONObject("data")?.optJSONArray("location")
+            if (loc != null && loc.length() > 0) {
+                val country = loc.optString(0, "")
+                val rest = (1 until loc.length()).joinToString(" ") { loc.optString(it, "") }
+                classifyIspText(rest, country)
+            } else {
+                "UNKNOWN"
+            }
+        } catch (_: Exception) {
+            "UNKNOWN"
+        }
+    }
+
     fun hasPublicIpv6(): Boolean {
         return try {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return false
@@ -268,13 +350,19 @@ object EdgeNodeReporter {
                     ssl.startHandshake()
                     ssl.outputStream.write(httpReq.toByteArray(StandardCharsets.US_ASCII))
                     ssl.outputStream.flush()
-                    val buf = ByteArray(512)
+                    val buf = ByteArray(1024)
                     val n = ssl.inputStream.read(buf)
                     if (n <= 0) return -1.0 to "eof_$port"
-                    val firstLine = String(buf, 0, n, StandardCharsets.UTF_8).lineSequence().firstOrNull().orEmpty()
+                    val rawResp = String(buf, 0, n, StandardCharsets.UTF_8)
+                    val firstLine = rawResp.lineSequence().firstOrNull().orEmpty()
                     val ok = if (port == 443) firstLine.contains("101") else (firstLine.contains("404") || firstLine.contains("200"))
                     if (!ok) {
-                        val reason = if (firstLine.contains("403")) "1034_or_403_$port" else "bad_${port}_${firstLine.take(24)}"
+                        val reason = if (firstLine.contains("403")) {
+                            val low = rawResp.lowercase(Locale.US)
+                            if ("1034" in low || "edge ip restricted" in low) "cf_1034" else "403_$port"
+                        } else {
+                            "bad_${port}_${firstLine.take(24)}"
+                        }
                         return -1.0 to reason
                     }
                     val rtt = (System.nanoTime() - t0) / 1_000_000.0
@@ -352,6 +440,7 @@ object EdgeNodeReporter {
     private fun postReport(
         cfg: Config,
         network: String,
+        isp: String,
         v4Ok: List<DualPortOutcome>,
         v6Ok: List<DualPortOutcome>,
         failed: List<DualPortOutcome>,
@@ -359,6 +448,7 @@ object EdgeNodeReporter {
     ): String {
         val report = JSONObject()
         report.put("device", cfg.device)
+        report.put("isp", isp)
         report.put("network", network)
 
         val j4 = JSONArray()
@@ -385,13 +475,12 @@ object EdgeNodeReporter {
 
         val jf = JSONArray()
         val failRatio = failed.size.toDouble() / max(1, totalAttempted)
-        if (!(failRatio > 0.80 && totalAttempted >= 10)) {
-            failed.take(25).forEach { r ->
-                jf.put(JSONObject().apply {
-                    put("ip", r.ip)
-                    put("reason", r.reason)
-                })
-            }
+        val circuitTripped = failRatio >= 0.75 && totalAttempted >= 10
+        failed.filter { !circuitTripped || it.reason == "cf_1034" }.take(25).forEach { r ->
+            jf.put(JSONObject().apply {
+                put("ip", r.ip)
+                put("reason", r.reason)
+            })
         }
 
         report.put("ipv4", j4)
@@ -509,8 +598,9 @@ object EdgeNodeReporter {
         val dropMsg = if (droppedCnt > 0) " (剔除${droppedCnt}个<${cfg.minSpeedMbps}Mbps)" else ""
         onStatus("正在自动上报 ${v4Ok.size} IPv4 / ${v6Ok.size} IPv6$dropMsg ...")
         val net = detectNetworkType(context)
-        val resp = postReport(cfg, net, v4Ok, v6Ok, failed, candidates.size)
-        "双端口通过 ${v4Ok.size + v6Ok.size}/${candidates.size}$dropMsg -> $resp"
+        val isp = detectIsp(context)
+        val resp = postReport(cfg, net, isp, v4Ok, v6Ok, failed, candidates.size)
+        "双端口通过 ${v4Ok.size + v6Ok.size}/${candidates.size} [isp=$isp]$dropMsg -> $resp"
     }
 
     /**
@@ -536,16 +626,33 @@ object EdgeNodeReporter {
 
         val wsPath = json.optString("ws_path", cfg.wsPath).ifBlank { cfg.wsPath }
         val xhPath = json.optString("xhttp_path", cfg.xhPath).ifBlank { cfg.xhPath }
+
+        val blocked1034List = mutableListOf<String>()
+        json.optJSONArray("blocked_1034")?.let { arr -> for (i in 0 until arr.length()) blocked1034List.add(arr.getString(i)) }
+        val blockedSlash24List = mutableListOf<String>()
+        json.optJSONArray("blocked_slash24")?.let { arr -> for (i in 0 until arr.length()) blockedSlash24List.add(arr.getString(i)) }
+        updateBlockedCache(blocked1034List, blockedSlash24List)
+
         val hasV6 = hasPublicIpv6()
         val allIps = LinkedHashSet<String>()
-        json.optJSONArray("ipv4")?.let { arr -> for (i in 0 until arr.length()) allIps.add(arr.getString(i)) }
+        json.optJSONArray("ipv4")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val ip = arr.getString(i)
+                if (ip !in cachedBlockedIps) allIps.add(ip)
+            }
+        }
         if (hasV6) {
-            json.optJSONArray("ipv6")?.let { arr -> for (i in 0 until arr.length()) allIps.add(arr.getString(i)) }
+            json.optJSONArray("ipv6")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val ip = arr.getString(i)
+                    if (ip !in cachedBlockedIps) allIps.add(ip)
+                }
+            }
         }
         json.optJSONArray("graveyard_retry")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val gip = arr.getString(i)
-                if (hasV6 || !gip.contains(":")) allIps.add(gip)
+                if (gip !in cachedBlockedIps && (hasV6 || !gip.contains(":"))) allIps.add(gip)
             }
         }
 
@@ -599,9 +706,10 @@ object EdgeNodeReporter {
 
         val (filteredV4, droppedCnt) = filterByMinSpeed(v4Ok, cfg.minSpeedMbps)
         val net = detectNetworkType(context)
+        val isp = detectIsp(context)
         val respMsg = if (cfg.autoUpload) {
             onProgress(1, 1, "", "正在自动上报云端...")
-            postReport(cfg, net, filteredV4, v6Ok, failed, ipList.size)
+            postReport(cfg, net, isp, filteredV4, v6Ok, failed, ipList.size)
         } else {
             "未开启自动上报"
         }
