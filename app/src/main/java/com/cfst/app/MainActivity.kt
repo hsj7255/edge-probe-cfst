@@ -100,7 +100,7 @@ fun SpeedTestApp(application: android.app.Application) {
                             color = Color.White.copy(alpha = 0.22f)
                         ) {
                             Text(
-                                text = "v2.3.3",
+                                text = "v2.3.4",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -146,63 +146,139 @@ fun SpeedTestApp(application: android.app.Application) {
             )
         }
     ) { padding ->
+        var controlExpanded by remember { mutableStateOf(true) }
+        LaunchedEffect(isTesting, results.size) {
+            if (!isTesting && results.isNotEmpty()) {
+                controlExpanded = false
+            } else if (results.isEmpty()) {
+                controlExpanded = true
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(12.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
         ) {
-            // 顶部一行环境状态条 + 调音入口
-            EnvStatusBar(
-                envBanner = envBanner,
-                isTesting = isTesting,
-                onRefresh = { viewModel.refreshEnvBanner() },
-                onOpenConfig = { showEdgeDialog = true }
-            )
+            if (!controlExpanded && results.isNotEmpty()) {
+                // 测出结果后默认折叠成单行紧凑控制条，释放手机端列表高度
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFFE8F5E9)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (isTesting) statusMessage else "✅ 达标 ${results.size} · ${if (probePreset == SpeedTestViewModel.ProbePreset.FAST) "日常" else "深度"}",
+                            fontSize = 12.sp,
+                            color = Color(0xFF1B5E20),
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { controlExpanded = true }
+                        )
+                        OutlinedButton(
+                            onClick = { if (isTesting) viewModel.stopTest() else viewModel.startTest() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text(if (isTesting) "停止" else "重测", fontSize = 11.sp, maxLines = 1)
+                        }
+                        IconButton(
+                            onClick = { showEdgeDialog = true },
+                            enabled = !isTesting,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Default.Tune, contentDescription = "调音", tint = Color(0xFF2E7D32), modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { controlExpanded = true },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Default.ExpandMore, contentDescription = "展开控制区", tint = Color(0xFF1B5E20), modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            } else {
+                // 顶部一行环境状态条 + 调音 + 折叠按钮
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        EnvStatusBar(
+                            envBanner = envBanner,
+                            isTesting = isTesting,
+                            onRefresh = { viewModel.refreshEnvBanner() },
+                            onOpenConfig = { showEdgeDialog = true }
+                        )
+                    }
+                    if (results.isNotEmpty()) {
+                        IconButton(
+                            onClick = { controlExpanded = false },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Default.ExpandLess, contentDescription = "收起控制区", tint = Color(0xFF1976D2))
+                        }
+                    }
+                }
 
-            Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
-            // 状态卡片
-            StatusCard(
-                isTesting = isTesting,
-                progress = progress,
-                statusMessage = statusMessage
-            )
+                // 状态卡片
+                StatusCard(
+                    isTesting = isTesting,
+                    progress = progress,
+                    statusMessage = statusMessage
+                )
 
-            Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
-            // 场景预设芯片（日常快速 / Wi-Fi 深度挖矿 / 仅先测延迟地区）
-            PresetBar(
-                isTesting = isTesting,
-                preset = probePreset,
-                stage1Only = stage1Only,
-                onSelectPreset = { viewModel.updateProbePreset(it) },
-                onToggleStage1Only = { viewModel.updateStage1Only(!stage1Only) }
-            )
+                // 场景预设芯片（日常快速 / Wi-Fi 深度挖矿 / 仅先测延迟地区）
+                PresetBar(
+                    isTesting = isTesting,
+                    preset = probePreset,
+                    stage1Only = stage1Only,
+                    onSelectPreset = { viewModel.updateProbePreset(it) },
+                    onToggleStage1Only = { viewModel.updateStage1Only(!stage1Only) }
+                )
 
-            Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
-            // 主控制按钮栏（单一主按钮「一键测速优选」+ 复制最佳 + 清空）
-            ControlBar(
-                isTesting = isTesting,
-                hasResults = results.isNotEmpty(),
-                onStartClick = { viewModel.startTest() },
-                onStopClick = { viewModel.stopTest() },
-                onCopyBestClick = {
-                    viewModel.getBestIp()?.let { viewModel.copyIp(it.ipAddress) }
-                },
-                onClearClick = { viewModel.clearResults() }
-            )
+                // 主控制按钮栏（单一主按钮「一键测速优选」+ 复制最佳 + 清空）
+                ControlBar(
+                    isTesting = isTesting,
+                    hasResults = results.isNotEmpty(),
+                    onStartClick = { viewModel.startTest() },
+                    onStopClick = { viewModel.stopTest() },
+                    onCopyBestClick = {
+                        viewModel.getBestIp()?.let { viewModel.copyIp(it.ipAddress) }
+                    },
+                    onClearClick = { viewModel.clearResults() }
+                )
 
-            Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+            }
 
             // 结果工作台 (撑满剩余高度)
             val filteredResults = remember(results, coloFilter) {
                 if (coloFilter == "ALL") results else results.filter { it.regionCode.equals(coloFilter, ignoreCase = true) }
             }
             val availableColos = remember(results) {
-                results.map { it.regionCode.uppercase() }.filter { it.isNotBlank() }.groupingBy { it }.eachCount()
-                    .entries.sortedByDescending { it.value }.take(8).map { it.key }
+                results.map { it.regionCode.uppercase() }.filter { it.isNotBlank() && it != "N/A" }
+                    .groupingBy { it }.eachCount()
+                    .entries.sortedByDescending { it.value }.map { it.key to it.value }
             }
             ResultsWorkspace(
                 results = filteredResults,
@@ -226,6 +302,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 onSelectLowLatency = { viewModel.selectByLatency(250.0) },
                 onSelectTop10 = { viewModel.selectTopN(10) },
                 onTestSelectedBandwidth = { viewModel.testSelectedBandwidth() },
+                onTestSingleIp = { ip -> viewModel.testSingleIpBandwidth(ip) },
                 onUploadSelected = { showUploadConfirm = true },
                 onToggleSort = { viewModel.updateSortByLatency(!sortByLatency) },
                 onExportClick = { showExportDialog = true },
@@ -564,7 +641,7 @@ fun ControlBar(
 fun ColumnScope.ResultsWorkspace(
     results: List<SpeedTestResult>,
     totalResultCount: Int,
-    availableColos: List<String>,
+    availableColos: List<Pair<String, Int>>,
     coloFilter: String,
     selectedIps: Set<String>,
     minSpeedMbps: Double,
@@ -583,6 +660,7 @@ fun ColumnScope.ResultsWorkspace(
     onSelectLowLatency: () -> Unit,
     onSelectTop10: () -> Unit,
     onTestSelectedBandwidth: () -> Unit,
+    onTestSingleIp: (String) -> Unit,
     onUploadSelected: () -> Unit,
     onToggleSort: () -> Unit,
     onExportClick: () -> Unit,
@@ -596,9 +674,17 @@ fun ColumnScope.ResultsWorkspace(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(12.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
             var showSpeedGuide by remember { mutableStateOf(false) }
+            var showCriteriaDialog by remember { mutableStateOf(false) }
+            var showColoMenu by remember { mutableStateOf(false) }
+            val defaultUnitMin = if (useMBps) (minSpeedMbps / 8.0) else minSpeedMbps
+            var customMinSpeed by remember(minSpeedMbps, useMBps) {
+                mutableStateOf(if (defaultUnitMin > 0.0) String.format("%.2f", defaultUnitMin).trimEnd('0').trimEnd('.') else "")
+            }
+            var customMaxLat by remember { mutableStateOf("") }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -606,8 +692,8 @@ fun ColumnScope.ResultsWorkspace(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = if (coloFilter == "ALL") "测速结果 (${results.size})" else "结果 (${results.size}/$totalResultCount)",
-                        fontSize = 15.sp,
+                        text = if (coloFilter == "ALL") "结果 (${results.size})" else "结果 (${results.size}/$totalResultCount)",
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Surface(
@@ -631,135 +717,49 @@ fun ColumnScope.ResultsWorkspace(
                             imageVector = Icons.Default.HelpOutline,
                             contentDescription = "网速体感标准",
                             tint = Color(0xFF1976D2),
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                     }
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (selectedIps.isNotEmpty()) {
-                        OutlinedButton(
-                            onClick = onTestSelectedBandwidth,
-                            enabled = !isTesting,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("测带宽", fontSize = 11.sp, maxLines = 1)
-                        }
-                        Button(
-                            onClick = onUploadSelected,
-                            enabled = !isTesting,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("上传(${selectedIps.size})", fontSize = 11.sp, maxLines = 1)
-                        }
-                    }
-
                     TextButton(
                         onClick = onToggleSort,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Sort,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(2.dp))
                         Text(
-                            text = if (sortByLatency) "延迟优先" else "速度优先",
-                            fontSize = 12.sp
+                            text = if (sortByLatency) "延迟" else "速度",
+                            fontSize = 11.sp
                         )
                     }
 
                     IconButton(
                         onClick = onExportClick,
                         enabled = results.isNotEmpty(),
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(28.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Share,
                             contentDescription = "Export",
                             tint = if (results.isNotEmpty()) Color(0xFF1976D2) else Color.Gray,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
             if (results.isNotEmpty() || totalResultCount > 0) {
-                if (availableColos.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = coloFilter == "ALL",
-                            onClick = { onSelectColo("ALL") },
-                            label = { Text("全部地区", fontSize = 11.sp) }
-                        )
-                        availableColos.forEach { colo ->
-                            FilterChip(
-                                selected = coloFilter.equals(colo, ignoreCase = true),
-                                onClick = { onSelectColo(if (coloFilter.equals(colo, ignoreCase = true)) "ALL" else colo) },
-                                label = { Text(colo, fontSize = 11.sp) }
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                }
-                // 可实时编辑的动态筛选标准栏（测速完成后随时可改）
-                val defaultUnitMin = if (useMBps) (minSpeedMbps / 8.0) else minSpeedMbps
-                var customMinSpeed by remember(minSpeedMbps, useMBps) {
-                    mutableStateOf(if (defaultUnitMin > 0.0) String.format("%.2f", defaultUnitMin).trimEnd('0').trimEnd('.') else "")
-                }
-                var customMaxLat by remember { mutableStateOf("") }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = customMinSpeed,
-                        onValueChange = { customMinSpeed = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                        label = { Text(if (useMBps) "最低MB/s" else "最低Mbps", fontSize = 10.sp) },
-                        placeholder = { Text("0", fontSize = 11.sp) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = customMaxLat,
-                        onValueChange = { customMaxLat = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                        label = { Text("最大ms", fontSize = 10.sp) },
-                        placeholder = { Text("不限", fontSize = 11.sp) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilledTonalButton(
-                        onClick = {
-                            onSelectByCriteria(customMinSpeed.toDoubleOrNull(), customMaxLat.toDoubleOrNull())
-                        },
-                        enabled = !isTesting,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(44.dp)
-                    ) {
-                        Text("按标准选", fontSize = 11.sp, maxLines = 1)
-                    }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -767,6 +767,41 @@ fun ColumnScope.ResultsWorkspace(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val unitLabel = if (useMBps) "MB/s" else "M"
+                    val critLabel = buildString {
+                        append("⚙ 标准")
+                        if (customMinSpeed.isNotBlank()) append(" ≥$customMinSpeed$unitLabel")
+                        if (customMaxLat.isNotBlank()) append(" ≤${customMaxLat}ms")
+                    }
+                    BatchActionChip(critLabel, enabled = !isTesting, onClick = { showCriteriaDialog = true })
+
+                    // 地区下拉框选择
+                    Box {
+                        val coloLabel = if (coloFilter == "ALL") "地区: 全部 ▾" else "地区: $coloFilter ▾"
+                        BatchActionChip(coloLabel, enabled = !isTesting && availableColos.isNotEmpty(), onClick = { showColoMenu = true })
+                        DropdownMenu(
+                            expanded = showColoMenu,
+                            onDismissRequest = { showColoMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("全部地区 ($totalResultCount)", fontSize = 13.sp) },
+                                onClick = {
+                                    onSelectColo("ALL")
+                                    showColoMenu = false
+                                }
+                            )
+                            availableColos.forEach { (colo, cnt) ->
+                                DropdownMenuItem(
+                                    text = { Text("$colo ($cnt)", fontSize = 13.sp) },
+                                    onClick = {
+                                        onSelectColo(colo)
+                                        showColoMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     BatchActionChip("Top10", enabled = !isTesting, onClick = onSelectTop10)
                     BatchActionChip("全选", enabled = !isTesting, onClick = onSelectAll)
                     BatchActionChip("反选", enabled = !isTesting, onClick = onInvertSelect)
@@ -774,8 +809,9 @@ fun ColumnScope.ResultsWorkspace(
                         BatchActionChip("清空(${selectedIps.size})", enabled = !isTesting, onClick = onClearSelect)
                     }
                 }
-                Spacer(modifier = Modifier.height(6.dp))
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
 
             if (results.isEmpty()) {
                 Box(
@@ -795,18 +831,107 @@ fun ColumnScope.ResultsWorkspace(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     items(results) { result ->
                         ResultItem(
                             result = result,
                             useMBps = useMBps,
+                            isTesting = isTesting,
                             isSelected = result.ipAddress in selectedIps,
                             onToggleSelect = { onToggleSelect(result.ipAddress) },
+                            onTestSingleIp = { onTestSingleIp(result.ipAddress) },
                             onCopyClick = { onCopyClick(result.ipAddress) }
                         )
                     }
                 }
+            }
+
+            if (selectedIps.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF2E7D32)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "已选 ${selectedIps.size} 个 IP",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = onTestSelectedBandwidth,
+                                enabled = !isTesting,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("测带宽", fontSize = 11.sp, maxLines = 1)
+                            }
+                            Button(
+                                onClick = onUploadSelected,
+                                enabled = !isTesting,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF2E7D32)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("上传(${selectedIps.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showCriteriaDialog) {
+                AlertDialog(
+                    onDismissRequest = { showCriteriaDialog = false },
+                    title = { Text("按标准自动勾选", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+                    text = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = customMinSpeed,
+                                onValueChange = { customMinSpeed = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                                label = { Text(if (useMBps) "最低MB/s" else "最低Mbps", fontSize = 11.sp) },
+                                placeholder = { Text("0", fontSize = 12.sp) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = customMaxLat,
+                                onValueChange = { customMaxLat = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                                label = { Text("最大ms", fontSize = 11.sp) },
+                                placeholder = { Text("不限", fontSize = 12.sp) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            onSelectByCriteria(customMinSpeed.toDoubleOrNull(), customMaxLat.toDoubleOrNull())
+                            showCriteriaDialog = false
+                        }) {
+                            Text("应用勾选")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showCriteriaDialog = false }) { Text("取消") }
+                    }
+                )
             }
             if (showSpeedGuide) {
                 SpeedGuideDialog(onDismiss = { showSpeedGuide = false })
@@ -833,8 +958,10 @@ private fun BatchActionChip(label: String, enabled: Boolean, onClick: () -> Unit
 fun ResultItem(
     result: SpeedTestResult,
     useMBps: Boolean,
+    isTesting: Boolean,
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
+    onTestSingleIp: () -> Unit,
     onCopyClick: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -845,33 +972,35 @@ fun ResultItem(
             containerColor = if (isSelected) Color(0xFFE8F5E9) else Color(0xFFFAFAFA)
         ),
         onClick = {
-            onCopyClick()
-            clipboardManager.setText(AnnotatedString(result.ipAddress))
+            if (!isTesting) {
+                onTestSingleIp()
+            }
         }
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 4.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 4.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Checkbox(
                 checked = isSelected,
                 onCheckedChange = { onToggleSelect() },
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(30.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
-            // IP 地址
+            // IP 地址与紧凑标签
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = result.ipAddress,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
+                        fontSize = 13.sp,
+                        maxLines = 1
                     )
                     if (result.regionCode.isNotEmpty() && result.regionCode != "N/A") {
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Surface(
                             shape = RoundedCornerShape(4.dp),
                             color = Color(0xFFE3F2FD)
@@ -881,16 +1010,16 @@ fun ResultItem(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFF1976D2),
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                                 maxLines = 1
                             )
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        text = "${result.packetLoss}% 丢包",
-                        fontSize = 12.sp,
+                        text = "${result.packetLoss}%丢包",
+                        fontSize = 11.sp,
                         color = if (result.packetLoss == 0.0) Color(0xFF4CAF50) else Color(0xFFFF9800)
                     )
                     val mbps = result.speedMbps
@@ -918,24 +1047,42 @@ fun ResultItem(
                 }
             }
 
-            // 延迟与速率
+            // 延迟、速率与独立复制按钮
             Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = "${String.format("%.2f", result.avgLatency)} ms",
-                    fontSize = 14.sp,
-                    color = when {
-                        result.avgLatency < 100 -> Color(0xFF4CAF50)
-                        result.avgLatency < 200 -> Color(0xFFFF9800)
-                        else -> Color(0xFFF44336)
-                    }
-                )
                 val displaySpd = if (useMBps) result.downloadSpeed else result.speedMbps
                 val unitStr = if (useMBps) "MB/s" else "Mbps"
                 Text(
                     text = "${String.format("%.2f", displaySpd)} $unitStr",
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
                     color = if (displaySpd > 0) Color(0xFF1976D2) else Color.Gray
                 )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "${String.format("%.0f", result.avgLatency)}ms",
+                        fontSize = 11.sp,
+                        color = when {
+                            result.avgLatency < 100 -> Color(0xFF4CAF50)
+                            result.avgLatency < 200 -> Color(0xFFFF9800)
+                            else -> Color(0xFFF44336)
+                        }
+                    )
+                    Text(
+                        text = "复制",
+                        fontSize = 11.sp,
+                        color = Color(0xFF1976D2),
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clickable {
+                                onCopyClick()
+                                clipboardManager.setText(AnnotatedString(result.ipAddress))
+                            }
+                            .padding(horizontal = 2.dp)
+                    )
+                }
             }
         }
     }

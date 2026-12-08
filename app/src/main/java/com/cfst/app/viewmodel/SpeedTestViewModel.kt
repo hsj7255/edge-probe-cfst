@@ -684,12 +684,21 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
     }
 
     fun testSelectedBandwidth() {
-        if (_isTesting.value) return
         val selected = _results.value.filter { it.ipAddress in _selectedIps.value }
         if (selected.isEmpty()) {
             _statusMessage.value = "请先勾选要测带宽的 IP"
             return
         }
+        runBandwidthRetest(selected, "已完成 ${selected.size} 个选中 IP 的稳态带宽实测")
+    }
+
+    fun testSingleIpBandwidth(ip: String) {
+        val target = _results.value.firstOrNull { it.ipAddress == ip } ?: return
+        runBandwidthRetest(listOf(target), "已完成 $ip 的单点带宽实测")
+    }
+
+    private fun runBandwidthRetest(targets: List<SpeedTestResult>, donePrefix: String) {
+        if (_isTesting.value || targets.isEmpty()) return
         viewModelScope.launch {
             _isTesting.value = true
             try {
@@ -703,7 +712,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                 }
                 val steadyBytes = if (_steadySizeMb.value >= 2) 2_000_000 else 1_000_000
                 engine.testSelectedBandwidth(
-                    selectedItems = selected,
+                    selectedItems = targets,
                     steadyBytes = steadyBytes,
                     onProgress = { p ->
                         _progress.value = p
@@ -714,11 +723,11 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                         val merged = _results.value.map { updatedMap[it.ipAddress] ?: it }
                         val sorted = if (_sortByLatency.value) merged.sortedBy { it.avgLatency } else merged.sortedByDescending { it.downloadSpeed }
                         _results.value = sorted
-                        _statusMessage.value = "已完成 ${updated.size} 个选中 IP 的稳态带宽实测"
+                        _statusMessage.value = donePrefix
                     }
                 )
             } catch (e: Exception) {
-                _statusMessage.value = "测选中带宽失败：${e.message}"
+                _statusMessage.value = "带宽实测失败：${e.message}"
             } finally {
                 _isTesting.value = false
             }
