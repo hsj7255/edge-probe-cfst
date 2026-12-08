@@ -15,6 +15,9 @@ data class SpeedTestResult(
     val regionCode: String,         // 地区码
     val testTime: Long = System.currentTimeMillis()  // 测试时间戳
 ) : Comparable<SpeedTestResult> {
+
+    val speedMbps: Double
+        get() = kotlin.math.round(downloadSpeed * 8.0 * 100.0) / 100.0
     
     override fun compareTo(other: SpeedTestResult): Int {
         // 先按丢包率升序，再按延迟升序，最后按下载速度降序
@@ -34,12 +37,12 @@ data class SpeedTestResult(
     }
     
     fun toCsvString(): String {
-        return "$ipAddress,$packetsSent,$packetsReceived,${String.format("%.2f", packetLoss)},${String.format("%.2f", avgLatency)},${String.format("%.2f", downloadSpeed)},$regionCode,${getTestTimeFormatted()}"
+        return "$ipAddress,$packetsSent,$packetsReceived,${String.format("%.2f", packetLoss)},${String.format("%.2f", avgLatency)},${String.format("%.2f", speedMbps)},$regionCode,${getTestTimeFormatted()}"
     }
     
     companion object {
         fun getCsvHeader(): String {
-            return "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,测试时间"
+            return "IP 地址,已发送,已接收,丢包率,平均延迟(ms),下载速度(Mbps),地区码,测试时间"
         }
     }
 }

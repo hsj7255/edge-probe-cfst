@@ -589,29 +589,43 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         _selectedIps.value = emptySet()
     }
 
+    private fun visibleResultsPool(): List<SpeedTestResult> {
+        val cf = _coloFilter.value
+        return if (cf == "ALL") _results.value else _results.value.filter { it.regionCode.equals(cf, ignoreCase = true) }
+    }
+
     fun selectAllIps() {
-        _selectedIps.value = _results.value.map { it.ipAddress }.toSet()
+        _selectedIps.value = visibleResultsPool().map { it.ipAddress }.toSet()
     }
 
     fun invertSelectedIps() {
         val cur = _selectedIps.value
-        _selectedIps.value = _results.value.map { it.ipAddress }.filter { it !in cur }.toSet()
+        _selectedIps.value = visibleResultsPool().map { it.ipAddress }.filter { it !in cur }.toSet()
+    }
+
+    fun selectByCriteria(minMbps: Double?, maxLatencyMs: Double?) {
+        val pool = visibleResultsPool()
+        val matched = pool.filter { item ->
+            val spdOk = minMbps == null || minMbps <= 0.0 || item.speedMbps >= minMbps
+            val latOk = maxLatencyMs == null || maxLatencyMs <= 0.0 || (item.avgLatency > 0 && item.avgLatency <= maxLatencyMs)
+            spdOk && latOk
+        }.map { it.ipAddress }.toSet()
+        _selectedIps.value = matched
+        val spdLabel = if (minMbps != null && minMbps > 0.0) "≥${String.format("%.1f", minMbps)}Mbps" else "不限速"
+        val latLabel = if (maxLatencyMs != null && maxLatencyMs > 0.0) "≤${maxLatencyMs.toInt()}ms" else "不限延迟"
+        _statusMessage.value = "按 [$spdLabel · $latLabel] 选中 ${matched.size}/${pool.size} 个 IP"
     }
 
     fun selectBySpeedThreshold(minMbps: Double) {
-        val matched = _results.value.filter { (it.downloadSpeed * 8.0) >= minMbps }.map { it.ipAddress }.toSet()
-        _selectedIps.value = matched
-        _statusMessage.value = "已按速率 ≥ ${String.format("%.1f", minMbps)} Mbps 选中 ${matched.size} 个 IP"
+        selectByCriteria(minMbps, null)
     }
 
     fun selectByLatency(maxLatencyMs: Double) {
-        val matched = _results.value.filter { it.avgLatency > 0 && it.avgLatency <= maxLatencyMs }.map { it.ipAddress }.toSet()
-        _selectedIps.value = matched
-        _statusMessage.value = "已按延迟 ≤ ${maxLatencyMs.toInt()} ms 选中 ${matched.size} 个 IP"
+        selectByCriteria(null, maxLatencyMs)
     }
 
     fun selectTopN(n: Int = 10) {
-        val matched = _results.value.take(n).map { it.ipAddress }.toSet()
+        val matched = visibleResultsPool().take(n).map { it.ipAddress }.toSet()
         _selectedIps.value = matched
         _statusMessage.value = "已选中前 ${matched.size} 个最优 IP"
     }

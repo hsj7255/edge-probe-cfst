@@ -217,6 +217,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 onInvertSelect = { viewModel.invertSelectedIps() },
                 onClearSelect = { viewModel.clearSelectedIps() },
                 onSelectByMinSpeed = { viewModel.selectBySpeedThreshold(edgeConfig.minSpeedMbps) },
+                onSelectByCriteria = { minM, maxMs -> viewModel.selectByCriteria(minM, maxMs) },
                 onSelectHighSpeed = { viewModel.selectBySpeedThreshold(3.0) },
                 onSelectLowLatency = { viewModel.selectByLatency(250.0) },
                 onSelectTop10 = { viewModel.selectTopN(10) },
@@ -520,6 +521,7 @@ fun ColumnScope.ResultsWorkspace(
     onInvertSelect: () -> Unit,
     onClearSelect: () -> Unit,
     onSelectByMinSpeed: () -> Unit,
+    onSelectByCriteria: (Double?, Double?) -> Unit,
     onSelectHighSpeed: () -> Unit,
     onSelectLowLatency: () -> Unit,
     onSelectTop10: () -> Unit,
@@ -631,6 +633,46 @@ fun ColumnScope.ResultsWorkspace(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                 }
+                // 可实时编辑的动态筛选标准栏（测速完成后随时可改）
+                var customMinMbps by remember(minSpeedMbps) { mutableStateOf(if (minSpeedMbps > 0.0) minSpeedMbps.toString() else "") }
+                var customMaxLat by remember { mutableStateOf("") }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customMinMbps,
+                        onValueChange = { customMinMbps = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                        label = { Text("最低Mbps", fontSize = 10.sp) },
+                        placeholder = { Text("0", fontSize = 11.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = customMaxLat,
+                        onValueChange = { customMaxLat = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                        label = { Text("最大ms", fontSize = 10.sp) },
+                        placeholder = { Text("不限", fontSize = 11.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            onSelectByCriteria(customMinMbps.toDoubleOrNull(), customMaxLat.toDoubleOrNull())
+                        },
+                        enabled = !isTesting,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(44.dp)
+                    ) {
+                        Text("按标准选", fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -638,9 +680,6 @@ fun ColumnScope.ResultsWorkspace(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    BatchActionChip("一键勾选达标(≥${String.format("%.1f", minSpeedMbps)}M)", enabled = !isTesting, onClick = onSelectByMinSpeed)
-                    BatchActionChip("≥3M高速", enabled = !isTesting, onClick = onSelectHighSpeed)
-                    BatchActionChip("<250ms", enabled = !isTesting, onClick = onSelectLowLatency)
                     BatchActionChip("Top10", enabled = !isTesting, onClick = onSelectTop10)
                     BatchActionChip("全选", enabled = !isTesting, onClick = onSelectAll)
                     BatchActionChip("反选", enabled = !isTesting, onClick = onInvertSelect)
@@ -775,9 +814,9 @@ fun ResultItem(
                     }
                 )
                 Text(
-                    text = "${String.format("%.2f", result.downloadSpeed)} MB/s",
+                    text = "${String.format("%.2f", result.speedMbps)} Mbps",
                     fontSize = 12.sp,
-                    color = if (result.downloadSpeed > 0) Color(0xFF1976D2) else Color.Gray
+                    color = if (result.speedMbps > 0) Color(0xFF1976D2) else Color.Gray
                 )
             }
         }
@@ -816,7 +855,7 @@ fun EnhancedSettingsDialog(
     var testCountText by remember { mutableStateOf(testCount.toString()) }
     var pingCountText by remember { mutableStateOf(pingCount.toString()) }
     var maxConcurrentPingsText by remember { mutableStateOf(maxConcurrentPings.toString()) }
-    var speedLimitText by remember { mutableStateOf(speedLimit.toString()) }
+    var speedLimitText by remember { mutableStateOf(if (speedLimit <= 0.0) "0.0" else String.format("%.1f", speedLimit * 8.0)) }
     var latencyLimitText by remember { mutableStateOf(latencyLimit.toString()) }
     var downloadTestCountText by remember { mutableStateOf(downloadTestCount.toString()) }
     var downloadDurationText by remember { mutableStateOf(downloadDuration.toString()) }
@@ -980,10 +1019,10 @@ fun EnhancedSettingsDialog(
                                 value = speedLimitText,
                                 onValueChange = {
                                     speedLimitText = it
-                                    it.toDoubleOrNull()?.let(viewModel::updateSpeedLimit)
+                                    it.toDoubleOrNull()?.let { mbps -> viewModel.updateSpeedLimit(mbps / 8.0) }
                                 },
-                                label = { Text("速度下限 (MB/s，0 为不限)") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                label = { Text("速度下限 (Mbps，0 为不限)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 modifier = Modifier.fillMaxWidth()
                             )
 
@@ -1573,7 +1612,7 @@ fun HistoryDialog(
                                                             color = Color.Gray
                                                         )
                                                         Text(
-                                                            text = "${String.format("%.2f", result.downloadSpeed)}MB/s",
+                                                            text = "${String.format("%.2f", result.speedMbps)} Mbps",
                                                             fontSize = 12.sp,
                                                             color = Color(0xFF1976D2)
                                                         )
@@ -1646,7 +1685,7 @@ fun HistoryDialog(
                                                                     color = Color.Gray
                                                                 )
                                                                 Text(
-                                                                    text = "下载: ${String.format("%.2f", result.downloadSpeed)} MB/s",
+                                                                    text = "下载: ${String.format("%.2f", result.speedMbps)} Mbps",
                                                                     fontSize = 11.sp,
                                                                     color = Color(0xFF1976D2)
                                                                 )
