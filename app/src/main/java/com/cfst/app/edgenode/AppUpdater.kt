@@ -102,47 +102,67 @@ object AppUpdater {
         }
     }
 
+    private val ghMirrors = listOf(
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
+        ""
+    )
+
     suspend fun downloadApk(
         context: Context,
         url: String,
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        try {
-            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val outFile = File(updatesDir, "EdgeProbe-update.apk")
-            if (outFile.exists()) outFile.delete()
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val outFile = File(updatesDir, "EdgeProbe-update.apk")
+        val candidateUrls = ghMirrors.map { prefix -> if (prefix.isEmpty()) url else "$prefix$url" }
+        var lastError: Exception? = null
 
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "EdgeProbe-CFST-Updater")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("下载失败 HTTP ${resp.code}"))
-                }
-                val body = resp.body ?: return@withContext Result.failure(IllegalStateException("响应体为空"))
-                val total = body.contentLength()
-                var downloaded = 0L
-                val buf = ByteArray(16384)
-                body.byteStream().use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            downloaded += n
-                            if (total > 0) {
-                                onProgress(((downloaded * 100L) / total).toInt().coerceIn(0, 100))
+        for (targetUrl in candidateUrls) {
+            try {
+                if (outFile.exists()) outFile.delete()
+                val req = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", "EdgeProbe-CFST-Updater")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastError = IllegalStateException("HTTP ${resp.code} ($targetUrl)")
+                        return@use
+                    }
+                    val body = resp.body ?: run {
+                        lastError = IllegalStateException("响应体为空")
+                        return@use
+                    }
+                    val total = body.contentLength()
+                    var downloaded = 0L
+                    val buf = ByteArray(16384)
+                    body.byteStream().use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                downloaded += n
+                                if (total > 0) {
+                                    onProgress(((downloaded * 100L) / total).toInt().coerceIn(0, 100))
+                                }
                             }
                         }
                     }
+                    if (outFile.length() > 1_000_000L) {
+                        onProgress(100)
+                        return@withContext Result.success(outFile)
+                    } else {
+                        lastError = IllegalStateException("安装包不完整 (${outFile.length()} B)")
+                    }
                 }
-                onProgress(100)
-                Result.success(outFile)
+            } catch (e: Exception) {
+                lastError = e
             }
-        } catch (e: Exception) {
-            Result.failure(e)
         }
+        Result.failure(lastError ?: IllegalStateException("所有下载源均失败"))
     }
 
     fun installApk(context: Context, apkFile: File) {
