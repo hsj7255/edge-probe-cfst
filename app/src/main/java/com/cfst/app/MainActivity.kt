@@ -82,6 +82,7 @@ fun SpeedTestApp(application: android.app.Application) {
     var showExportDialog by remember { mutableStateOf(false) }
     var showEdgeDialog by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
+    var showUploadConfirm by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -99,7 +100,7 @@ fun SpeedTestApp(application: android.app.Application) {
                             color = Color.White.copy(alpha = 0.22f)
                         ) {
                             Text(
-                                text = "v2.3.1",
+                                text = "v2.3.2",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -225,7 +226,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 onSelectLowLatency = { viewModel.selectByLatency(250.0) },
                 onSelectTop10 = { viewModel.selectTopN(10) },
                 onTestSelectedBandwidth = { viewModel.testSelectedBandwidth() },
-                onUploadSelected = { viewModel.uploadSelectedIps() },
+                onUploadSelected = { showUploadConfirm = true },
                 onToggleSort = { viewModel.updateSortByLatency(!sortByLatency) },
                 onExportClick = { showExportDialog = true },
                 onCopyClick = { ip -> viewModel.copyIp(ip) }
@@ -286,6 +287,57 @@ fun SpeedTestApp(application: android.app.Application) {
     // 使用说明弹窗
     if (showHelpDialog) {
         HelpGuideDialog(onDismiss = { showHelpDialog = false })
+    }
+
+    // 上传前二次确认弹窗（防误传低速 IP）
+    if (showUploadConfirm) {
+        val selectedList = results.filter { it.ipAddress in selectedIps }
+        val minM = edgeConfig.minSpeedMbps
+        val lowCount = if (minM > 0.0) selectedList.count { it.speedMbps < minM } else 0
+        val highCount = selectedList.size - lowCount
+        val minSpd = selectedList.minOfOrNull { it.speedMbps } ?: 0.0
+        val maxSpd = selectedList.maxOfOrNull { it.speedMbps } ?: 0.0
+        AlertDialog(
+            onDismissRequest = { showUploadConfirm = false },
+            title = { Text("确认上传到云端库？", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("已勾选 ${selectedList.size} 个 IP（速率范围 ${String.format("%.2f", minSpd)} ~ ${String.format("%.2f", maxSpd)} Mbps）", fontSize = 13.sp)
+                    if (lowCount > 0) {
+                        Text(
+                            text = "⚠️ 注意：其中有 $lowCount 个 IP 低于最低门槛 (${String.format("%.1f", minM)} Mbps)！建议仅上传达标的 $highCount 个高速 IP。",
+                            fontSize = 12.sp,
+                            color = Color(0xFFD84315),
+                            fontWeight = FontWeight.Medium
+                        )
+                    } else {
+                        Text("全部所选 IP 均已达到门槛，确认后将执行双端口核验并同步云端。", fontSize = 12.sp, color = Color(0xFF2E7D32))
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (lowCount > 0 && highCount > 0) {
+                        Button(
+                            onClick = {
+                                showUploadConfirm = false
+                                viewModel.uploadSelectedIps(onlyAboveMinSpeed = true)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                        ) { Text("仅传达标($highCount)", fontSize = 12.sp) }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showUploadConfirm = false
+                            viewModel.uploadSelectedIps(onlyAboveMinSpeed = false)
+                        }
+                    ) { Text("全部上传(${selectedList.size})", fontSize = 12.sp) }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUploadConfirm = false }) { Text("取消") }
+            }
+        )
     }
 }
 

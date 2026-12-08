@@ -305,25 +305,35 @@ object EdgeNodeReporter {
                 errorMessage = "检测到 VPN/代理已开启，请先关闭 FlClash，或在调音配置中开启「已配置 FlClash 绕过应用」并把本应用加入绕过列表"
             )
         }
-        val ipip = checkIpipNet(timeoutMs = 1500)
+        var ipip = checkIpipNet(timeoutMs = 2800)
+        if (!ipip.ok && ipip.errorMessage.contains("timeout", ignoreCase = true)) {
+            ipip = checkIpipNet(timeoutMs = 2800)
+        }
         if (!ipip.ok) {
-            // 若 VPN 开启但 1.5s 无法校验国内出口，为防污染云端库也做拦截
+            // 若明确识别到海外 IP（非中国），直接拦截
+            if (ipip.errorMessage.startsWith("防呆拦截：当前出口为海外")) {
+                return ipip
+            }
+            // 若 VPN 开启但 ipip.net 接口偶发超时，先用本地或 cfTrace 判断是否走代理
             return if (vpnOn) {
-                DirectCheckResult(
-                    ok = false,
-                    errorMessage = "防呆拦截：VPN 开启状态下无法验证直连出口 (${ipip.errorMessage})，请检查 FlClash 绕过配置"
-                )
+                val cfTrace = checkCfTraceDirect(timeoutMs = 2000)
+                if (!cfTrace.first) {
+                    DirectCheckResult(ok = false, errorMessage = cfTrace.second)
+                } else {
+                    val localIsp = detectIspLocalOnly(context)
+                    if (localIsp != "UNKNOWN") lastVerifiedIsp = localIsp
+                    DirectCheckResult(ok = true, isp = localIsp, locationText = "直连(绕过校验通过)")
+                }
             } else {
-                // 未开 VPN 时若接口偶发超时，降级用本地 SIM/基础检测放行
                 val localIsp = detectIspLocalOnly(context)
                 if (localIsp != "UNKNOWN") lastVerifiedIsp = localIsp
                 DirectCheckResult(ok = true, isp = localIsp, locationText = "直连(超时降级)")
             }
         }
         // 规则模式防呆：Clash GEOIP,CN,DIRECT 会让 myip.ipip.net 返回国内 IP，
-        // 必须追加校验海外域名 speed.cloudflare.com/cdn-cgi/trace 确认是否也走物理直连
+        // 仅当明确探测到海外域名走了代理/WARP 时才拦截（直连超时说明未走代理，不应误拦）
         if (vpnOn) {
-            val cfTrace = checkCfTraceDirect(timeoutMs = 1500)
+            val cfTrace = checkCfTraceDirect(timeoutMs = 2000)
             if (!cfTrace.first) {
                 return DirectCheckResult(
                     ok = false,
@@ -339,10 +349,11 @@ object EdgeNodeReporter {
         return ipip
     }
 
-    private fun checkCfTraceDirect(timeoutMs: Int = 1500): Pair<Boolean, String> {
+    private fun checkCfTraceDirect(timeoutMs: Int = 2000): Pair<Boolean, String> {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("https://speed.cloudflare.com/cdn-cgi/trace").openConnection() as HttpURLConnection).apply {
+            // 使用明文 HTTP 避免国内直连 HTTPS SNI 阻断；若走了代理会毫秒级返回海外 loc 或 warp=on
+            conn = (URL("http://cp.cloudflare.com/cdn-cgi/trace").openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 setRequestProperty("User-Agent", "EdgeProbe-CFST/2.3")
@@ -355,13 +366,13 @@ object EdgeNodeReporter {
             val warp = map["warp"].orEmpty().lowercase(Locale.US)
             val ip = map["ip"].orEmpty()
             if (warp == "on" || warp == "plus" || (loc.isNotEmpty() && loc != "CN")) {
-                false to "防呆拦截：规则模式下海外流量已进入代理/WARP（出口 $ip · loc=$loc · warp=$warp），请在 FlClash「绕过应用列表」勾选本应用！"
+                false to "防呆拦截：海外流量已进入代理/WARP（出口 $ip · loc=$loc · warp=$warp），请在 FlClash「绕过应用列表」勾选本应用！"
             } else {
                 true to "ok"
             }
         } catch (_: Exception) {
-            // 国内直连访问 speed.cloudflare.com 偶发 SNI/超时时，若 VPN 开启仍不放行无法核验的规则模式
-            false to "防呆拦截：VPN 开启且无法确认海外域名是否绕过代理，请确认已在 FlClash 绕过应用列表勾选本应用"
+            // 直连海外节点超时/重置恰恰证明未走代理通道（走代理必秒通），放行以免误杀
+            true to "ok_direct_timeout"
         } finally {
             conn?.disconnect()
         }

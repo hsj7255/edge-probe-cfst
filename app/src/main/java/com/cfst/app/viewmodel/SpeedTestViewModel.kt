@@ -646,11 +646,17 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         _statusMessage.value = "已选中前 ${matched.size} 个最优 IP"
     }
 
-    fun uploadSelectedIps() {
+    fun uploadSelectedIps(onlyAboveMinSpeed: Boolean = false) {
         if (_isTesting.value) return
-        val selected = _results.value.filter { it.ipAddress in _selectedIps.value }
+        val minM = _edgeConfig.value.minSpeedMbps
+        val rawSelected = _results.value.filter { it.ipAddress in _selectedIps.value }
+        val selected = if (onlyAboveMinSpeed && minM > 0.0) {
+            rawSelected.filter { it.speedMbps >= minM }
+        } else {
+            rawSelected
+        }
         if (selected.isEmpty()) {
-            _statusMessage.value = "请先勾选要上传的 IP"
+            _statusMessage.value = if (onlyAboveMinSpeed) "所选 IP 均低于 ${String.format("%.1f", minM)} Mbps，已取消上传" else "请先勾选要上传的 IP"
             return
         }
         viewModelScope.launch {
@@ -1284,8 +1290,12 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                         }
                         _results.value = sortedResults
                         val minM = cfg.minSpeedMbps
-                        val preselect = sortedResults.filter { (it.downloadSpeed * 8.0) >= minM }.map { it.ipAddress }.toSet()
-                        _selectedIps.value = if (preselect.isNotEmpty()) preselect else sortedResults.take(4).map { it.ipAddress }.toSet()
+                        val preselect = if (minM > 0.0) {
+                            sortedResults.filter { it.speedMbps >= minM }.map { it.ipAddress }.toSet()
+                        } else {
+                            sortedResults.map { it.ipAddress }.toSet()
+                        }
+                        _selectedIps.value = preselect
                         saveCurrentResultsToHistory()
                         refreshEnvBanner()
 
