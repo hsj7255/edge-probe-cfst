@@ -99,7 +99,7 @@ fun SpeedTestApp(application: android.app.Application) {
                             color = Color.White.copy(alpha = 0.22f)
                         ) {
                             Text(
-                                text = "v2.3.0",
+                                text = "v2.3.1",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
