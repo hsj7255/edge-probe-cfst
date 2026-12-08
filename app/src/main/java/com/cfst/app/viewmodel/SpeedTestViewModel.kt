@@ -228,12 +228,32 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
     private val _targetWsPath = MutableStateFlow("/ws")
     val targetWsPath: StateFlow<String> = _targetWsPath.asStateFlow()
 
+    enum class ProbePreset { FAST, DEEP_WIFI }
+
     // EdgeNode 自动上报配置状态与手动勾选状态
     private val _edgeConfig = MutableStateFlow(EdgeNodeReporter.Config())
     val edgeConfig: StateFlow<EdgeNodeReporter.Config> = _edgeConfig.asStateFlow()
 
     private val _selectedIps = MutableStateFlow<Set<String>>(emptySet())
     val selectedIps: StateFlow<Set<String>> = _selectedIps.asStateFlow()
+
+    private val _probePreset = MutableStateFlow(ProbePreset.FAST)
+    val probePreset: StateFlow<ProbePreset> = _probePreset.asStateFlow()
+
+    private val _stage1Only = MutableStateFlow(false)
+    val stage1Only: StateFlow<Boolean> = _stage1Only.asStateFlow()
+
+    private val _coloFilter = MutableStateFlow("ALL")
+    val coloFilter: StateFlow<String> = _coloFilter.asStateFlow()
+
+    private val _cloudLibCount = MutableStateFlow<Int?>(null)
+    val cloudLibCount: StateFlow<Int?> = _cloudLibCount.asStateFlow()
+
+    private val _envBanner = MutableStateFlow("正在检测网络环境...")
+    val envBanner: StateFlow<String> = _envBanner.asStateFlow()
+
+    private val _steadySizeMb = MutableStateFlow(1)
+    val steadySizeMb: StateFlow<Int> = _steadySizeMb.asStateFlow()
 
     // App 内更新检查与下载安装状态
     private val _updateInfo = MutableStateFlow<AppUpdater.UpdateInfo?>(null)
@@ -343,6 +363,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                 // 忽略读取错误
             }
             checkAppUpdate(silent = true)
+            refreshEnvBanner()
             
             // 监听排序方式变化，重新排序当前结果
             _sortByLatency.collect { sortByLatency ->
@@ -438,6 +459,45 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         savePref { it.putString(PREF_TARGET_WS_PATH, path) }
     }
 
+    fun updateProbePreset(preset: ProbePreset) {
+        _probePreset.value = preset
+    }
+
+    fun updateStage1Only(enabled: Boolean) {
+        _stage1Only.value = enabled
+    }
+
+    fun updateColoFilter(colo: String) {
+        _coloFilter.value = colo
+    }
+
+    fun updateSteadySizeMb(mb: Int) {
+        _steadySizeMb.value = if (mb >= 2) 2 else 1
+    }
+
+    fun refreshEnvBanner() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = _edgeConfig.value
+            val net = when (EdgeNodeReporter.detectNetworkType(application)) {
+                "wifi" -> "Wi-Fi"
+                "5g_cellular" -> "5G"
+                "ethernet" -> "有线"
+                else -> "未知网络"
+            }
+            val vpnOn = EdgeNodeReporter.isVpnActive(application)
+            val bypassText = when {
+                !vpnOn -> "直连就绪"
+                cfg.flclashBypassConfigured -> "FlClash已配绕过"
+                else -> "VPN开启(需绕过)"
+            }
+            val v6Text = if (cfg.ipv4OnlySaveData) "仅IPv4(省流)" else if (EdgeNodeReporter.hasPublicIpv6()) "双栈V4+V6" else "仅IPv4"
+            val snap = EdgeNodeReporter.fetchCloudPoolSnapshot(application)
+            if (snap.libraryCount > 0) _cloudLibCount.value = snap.libraryCount
+            val libStr = _cloudLibCount.value?.let { "库 $it" } ?: "库待拉取"
+            _envBanner.value = "$net · $v6Text · $bypassText · $libStr"
+        }
+    }
+
     fun updateEdgeConfig(cfg: EdgeNodeReporter.Config) {
         EdgeNodeReporter.saveConfig(application, cfg)
         val saved = EdgeNodeReporter.loadConfig(application)
@@ -452,6 +512,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                     .putBoolean(PREF_ENABLE_TARGET_PROBE, true)
             }
         }
+        refreshEnvBanner()
     }
 
     fun importEdgeConfigJson(rawJson: String): Boolean {
@@ -464,6 +525,10 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
             _statusMessage.value = "导入失败：JSON 格式无效 (${e.message})"
             false
         }
+    }
+
+    fun exportEdgeConfigJson(): String {
+        return EdgeNodeReporter.exportConfigToJson(_edgeConfig.value)
     }
 
     fun checkAppUpdate(silent: Boolean = false) {
@@ -553,10 +618,6 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
 
     fun uploadSelectedIps() {
         if (_isTesting.value) return
-        if (EdgeNodeReporter.isVpnActive(application)) {
-            _statusMessage.value = "检测到 VPN/代理已开启，请先关闭 Clash/FlClash 再校验上报"
-            return
-        }
         val selected = _results.value.filter { it.ipAddress in _selectedIps.value }
         if (selected.isEmpty()) {
             _statusMessage.value = "请先勾选要上传的 IP"
@@ -565,6 +626,14 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         viewModelScope.launch {
             _isTesting.value = true
             try {
+                _statusMessage.value = "正在校验直连出口..."
+                val check = withContext(Dispatchers.IO) {
+                    EdgeNodeReporter.verifyDirectConnection(application, _edgeConfig.value)
+                }
+                if (!check.ok) {
+                    _statusMessage.value = check.errorMessage
+                    return@launch
+                }
                 val msg = EdgeNodeReporter.verifyAndReportSelected(application, selected) { st ->
                     _statusMessage.value = st
                 }
@@ -578,28 +647,42 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         }
     }
 
-    fun startCloudPoolProbe() {
+    fun testSelectedBandwidth() {
         if (_isTesting.value) return
-        if (EdgeNodeReporter.isVpnActive(application)) {
-            _statusMessage.value = "检测到 VPN/代理已开启，请先关闭 Clash/FlClash 再巡检"
+        val selected = _results.value.filter { it.ipAddress in _selectedIps.value }
+        if (selected.isEmpty()) {
+            _statusMessage.value = "请先勾选要测带宽的 IP"
             return
         }
         viewModelScope.launch {
             _isTesting.value = true
-            _results.value = emptyList()
-            _selectedIps.value = emptySet()
-            _statusMessage.value = "正在启动云端候选池 & 坟场巡检..."
             try {
-                val (list, summary) = EdgeNodeReporter.runCloudPoolProbe(application) { cur, tot, ip, st ->
-                    _progress.value = SpeedTestEngine.TestProgress(cur, tot, ip, st)
-                    _statusMessage.value = st
+                _statusMessage.value = "正在校验直连出口..."
+                val check = withContext(Dispatchers.IO) {
+                    EdgeNodeReporter.verifyDirectConnection(application, _edgeConfig.value)
                 }
-                val sorted = if (_sortByLatency.value) list.sortedBy { it.avgLatency } else list.sortedByDescending { it.downloadSpeed }
-                _results.value = sorted
-                _statusMessage.value = summary
-                saveCurrentResultsToHistory()
+                if (!check.ok) {
+                    _statusMessage.value = check.errorMessage
+                    return@launch
+                }
+                val steadyBytes = if (_steadySizeMb.value >= 2) 2_000_000 else 1_000_000
+                engine.testSelectedBandwidth(
+                    selectedItems = selected,
+                    steadyBytes = steadyBytes,
+                    onProgress = { p ->
+                        _progress.value = p
+                        _statusMessage.value = p.status
+                    },
+                    onComplete = { updated ->
+                        val updatedMap = updated.associateBy { it.ipAddress }
+                        val merged = _results.value.map { updatedMap[it.ipAddress] ?: it }
+                        val sorted = if (_sortByLatency.value) merged.sortedBy { it.avgLatency } else merged.sortedByDescending { it.downloadSpeed }
+                        _results.value = sorted
+                        _statusMessage.value = "已完成 ${updated.size} 个选中 IP 的稳态带宽实测"
+                    }
+                )
             } catch (e: Exception) {
-                _statusMessage.value = "云端池巡检失败：${e.message}"
+                _statusMessage.value = "测选中带宽失败：${e.message}"
             } finally {
                 _isTesting.value = false
             }
@@ -1080,85 +1163,88 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
     }
     
     /**
-     * 开始测速
+     * 一键测速优选（融合云端池巡检 + 公开优选源 + 新段探索 + 四级漏斗）
      */
     fun startTest() {
         if (_isTesting.value) return
-        if (ipRanges.isEmpty()) {
-            _statusMessage.value = "请先加载 IP 段文件"
-            return
-        }
-        if (EdgeNodeReporter.isVpnActive(application)) {
-            _statusMessage.value = "检测到 VPN/代理已开启，请先关闭 Clash/FlClash 再测速"
-            return
-        }
 
-        val activeIpRanges = if (_useSpecifiedIpSegments.value) {
-            val selectedSegments = _availableIpSegments.value.filter { it in _selectedSpecifiedIpSegments.value }
-            if (selectedSegments.isEmpty()) {
-                _statusMessage.value = "请先选择至少一个指定 IP 段"
-                return
-            }
-            IpRangeParser.parseIpFile(selectedSegments.joinToString("\n"))
-        } else if (!_useIpv6.value && EdgeNodeReporter.hasPublicIpv6()) {
-            val sharedPreferences = application.getSharedPreferences("ip_cache", Context.MODE_PRIVATE)
-            val v6Text = sharedPreferences.getString(IPV6_FILE_KEY, builtInIpv6Ranges) ?: builtInIpv6Ranges
-            ipRanges + IpRangeParser.parseIpFile(v6Text)
-        } else {
-            ipRanges
-        }
-
-        if (activeIpRanges.isEmpty()) {
-            _statusMessage.value = "当前选择的 IP 段无效，请重新选择"
-            return
-        }
-
-        val hasDualStack = activeIpRanges.any { !it.isIpv6 } && activeIpRanges.any { it.isIpv6 }
         viewModelScope.launch {
             _isTesting.value = true
             _results.value = emptyList()
             _selectedIps.value = emptySet()
-            _statusMessage.value = if (hasDualStack) {
-                "检测到公网 IPv6，开启双栈同测 (IPv4 + IPv6)..."
-            } else if (!_useIpv6.value) {
-                "当前无公网 IPv6，已自动跳过，仅测 IPv4..."
-            } else {
-                "开始测速..."
-            }
-
-            val config = SpeedTestEngine.TestConfig(
-                testCount = _testCount.value,
-                pingCount = _pingCount.value,
-                downloadTest = _enableDownloadTest.value,
-                downloadDuration = _downloadDuration.value * 1000L,  // 秒转毫秒
-                speedLimit = _speedLimit.value,
-                latencyLimit = _latencyLimit.value,
-                downloadTestCount = _downloadTestCount.value,
-                pingFirst = true,
-                maxConcurrentDownloads = 5,
-                maxConcurrentPings = _maxConcurrentPings.value,
-                enableTargetProbe = _enableTargetProbe.value,
-                targetDomain = _targetDomain.value,
-                targetWsPath = _targetWsPath.value
-            )
-
-            val currentResults = mutableListOf<SpeedTestResult>()
+            _coloFilter.value = "ALL"
 
             try {
-                engine.startTest(
+                val cfg = _edgeConfig.value
+                _statusMessage.value = "1s 防呆自检：校验直连出口..."
+                val check = withContext(Dispatchers.IO) {
+                    EdgeNodeReporter.verifyDirectConnection(application, cfg)
+                }
+                if (!check.ok) {
+                    _statusMessage.value = check.errorMessage
+                    _isTesting.value = false
+                    return@launch
+                }
+
+                val netType = EdgeNodeReporter.detectNetworkType(application)
+                val hasV6 = !cfg.ipv4OnlySaveData && EdgeNodeReporter.hasPublicIpv6()
+                val isDeep = _probePreset.value == ProbePreset.DEEP_WIFI
+
+                _statusMessage.value = "正在聚合云端库、坟场复活与公开优选种子 (${check.isp})..."
+                val cloudSnap = EdgeNodeReporter.fetchCloudPoolSnapshot(application)
+                if (cloudSnap.libraryCount > 0) _cloudLibCount.value = cloudSnap.libraryCount
+                val publicSeeds = EdgeNodeReporter.fetchPublicOptimizedSeeds(includeIpv6 = hasV6)
+
+                val seedList = LinkedHashSet<String>()
+                seedList.addAll(cloudSnap.ipv4)
+                seedList.addAll(cloudSnap.graveyardRetry.filter { hasV6 || !it.contains(":") })
+                if (hasV6) seedList.addAll(cloudSnap.ipv6)
+                seedList.addAll(publicSeeds)
+
+                val activeIpRanges = if (_useSpecifiedIpSegments.value) {
+                    val selectedSegments = _availableIpSegments.value.filter { it in _selectedSpecifiedIpSegments.value }
+                    if (selectedSegments.isEmpty()) {
+                        _statusMessage.value = "请先选择至少一个指定 IP 段"
+                        _isTesting.value = false
+                        return@launch
+                    }
+                    IpRangeParser.parseIpFile(selectedSegments.joinToString("\n"))
+                } else if (hasV6) {
+                    val sharedPreferences = application.getSharedPreferences("ip_cache", Context.MODE_PRIVATE)
+                    val v6Text = sharedPreferences.getString(IPV6_FILE_KEY, builtInIpv6Ranges) ?: builtInIpv6Ranges
+                    ipRanges + IpRangeParser.parseIpFile(v6Text)
+                } else {
+                    ipRanges
+                }
+
+                val targetTotal = if (isDeep) 260 else maxOf(80, _testCount.value)
+                val funnelConfig = SpeedTestEngine.FunnelConfig(
+                    targetCount = targetTotal,
+                    pingCount = _pingCount.value.coerceIn(2, 4),
+                    pingTimeout = 1000,
+                    maxConcurrentPings = _maxConcurrentPings.value.coerceIn(8, 20),
+                    maxConcurrentDownloads = 6,
+                    minSpeedMbps = cfg.minSpeedMbps,
+                    enableHotChase = isDeep && netType == "wifi",
+                    steadyBytes = if (_steadySizeMb.value >= 2) 2_000_000 else 1_000_000,
+                    steadyTopN = if (isDeep) 18 else 14,
+                    stage1Only = _stage1Only.value
+                )
+
+                val dualLabel = if (hasV6) "双栈 V4+V6" else if (cfg.ipv4OnlySaveData) "仅 IPv4(省流)" else "仅 IPv4(无公网V6)"
+                _statusMessage.value = "四级漏斗启动 [$dualLabel · ${check.isp}] 种子 ${seedList.size} + 抽样至 $targetTotal..."
+
+                engine.startFunnelTest(
+                    seedIps = seedList.toList(),
                     ipRanges = activeIpRanges,
-                    config = config,
+                    config = funnelConfig,
                     onProgress = { progress ->
                         _progress.value = progress
                         _statusMessage.value = progress.status
                     },
-                    onResult = { result ->
-                        currentResults.add(result)
-                        _results.value = if (_sortByLatency.value) {
-                            currentResults.sortedBy { it.avgLatency }
-                        } else {
-                            currentResults.sortedByDescending { it.downloadSpeed }
-                        }
+                    onSnapshot = { snapList ->
+                        val sorted = if (_sortByLatency.value) snapList.sortedBy { it.avgLatency } else snapList.sortedByDescending { it.downloadSpeed }
+                        _results.value = sorted
                     },
                     onComplete = { finalResults ->
                         val sortedResults = if (_sortByLatency.value) {
@@ -1167,14 +1253,19 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                             finalResults.sortedByDescending { it.downloadSpeed }
                         }
                         _results.value = sortedResults
+                        val minM = cfg.minSpeedMbps
+                        val preselect = sortedResults.filter { (it.downloadSpeed * 8.0) >= minM }.map { it.ipAddress }.toSet()
+                        _selectedIps.value = if (preselect.isNotEmpty()) preselect else sortedResults.take(4).map { it.ipAddress }.toSet()
                         saveCurrentResultsToHistory()
-                        if (sortedResults.isNotEmpty() && _edgeConfig.value.autoUpload) {
+                        refreshEnvBanner()
+
+                        if (!_stage1Only.value && sortedResults.isNotEmpty() && cfg.autoUpload) {
                             viewModelScope.launch {
                                 try {
                                     val reportMsg = EdgeNodeReporter.verifyAndReportBatch(application, sortedResults) { st ->
                                         _statusMessage.value = st
                                     }
-                                    _statusMessage.value = "测速 ${sortedResults.size} 个 | $reportMsg"
+                                    _statusMessage.value = "四级漏斗完成 ${sortedResults.size} 个 [$dualLabel] | $reportMsg"
                                 } catch (ex: Exception) {
                                     _statusMessage.value = "测速 ${sortedResults.size} 个 | 自动上报失败: ${ex.message}"
                                 } finally {
@@ -1183,17 +1274,16 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                             }
                         } else {
                             _isTesting.value = false
-                            _statusMessage.value = if (finalResults.isNotEmpty()) {
-                                "测速完成，找到 ${finalResults.size} 个可用 IP"
+                            _statusMessage.value = if (_stage1Only.value) {
+                                "第 1 级完成 (${sortedResults.size} 存活)，可按地区筛选后点「测选中带宽」"
+                            } else if (sortedResults.isNotEmpty()) {
+                                "四级漏斗完成，保留 ${sortedResults.size} 个优胜 IP（已预选 ${_selectedIps.value.size} 个，可确认上传）"
                             } else {
                                 "测速完成，未找到可用 IP"
                             }
                         }
                     }
                 )
-            } catch (e: java.io.IOException) {
-                _isTesting.value = false
-                _statusMessage.value = "测速失败：${e.message}"
             } catch (e: Exception) {
                 _isTesting.value = false
                 _statusMessage.value = "测速失败：${e.message}"

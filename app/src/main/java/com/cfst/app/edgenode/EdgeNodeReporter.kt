@@ -47,6 +47,8 @@ object EdgeNodeReporter {
     private const val KEY_MAX_UPLOAD_V4 = "max_upload_v4"
     private const val KEY_MAX_UPLOAD_V6 = "max_upload_v6"
     private const val KEY_MIN_SPEED_MBPS = "min_speed_mbps"
+    private const val KEY_FLCLASH_BYPASS = "flclash_bypass_configured"
+    private const val KEY_IPV4_ONLY_SAVE_DATA = "ipv4_only_save_data"
 
     const val DEFAULT_REPORT_BASE = ""
     const val DEFAULT_AUTH_KEY = ""
@@ -101,10 +103,28 @@ object EdgeNodeReporter {
         val wsPath: String = DEFAULT_WS,
         val xhPath: String = DEFAULT_XH,
         val device: String = "mobile",
-        val autoUpload: Boolean = true,
+        val autoUpload: Boolean = false,
         val maxUploadV4: Int = 10,
         val maxUploadV6: Int = 5,
-        val minSpeedMbps: Double = 1.0
+        val minSpeedMbps: Double = 1.0,
+        val flclashBypassConfigured: Boolean = false,
+        val ipv4OnlySaveData: Boolean = false
+    )
+
+    data class DirectCheckResult(
+        val ok: Boolean,
+        val isp: String = "UNKNOWN",
+        val locationText: String = "",
+        val errorMessage: String = ""
+    )
+
+    data class CloudPoolSnapshot(
+        val ipv4: List<String> = emptyList(),
+        val ipv6: List<String> = emptyList(),
+        val graveyardRetry: List<String> = emptyList(),
+        val wsPath: String = DEFAULT_WS,
+        val xhPath: String = DEFAULT_XH,
+        val libraryCount: Int = 0
     )
 
     data class DualPortOutcome(
@@ -130,10 +150,12 @@ object EdgeNodeReporter {
             wsPath = prefs.getString(KEY_WS_PATH, DEFAULT_WS)?.trim()?.ifEmpty { DEFAULT_WS } ?: DEFAULT_WS,
             xhPath = prefs.getString(KEY_XH_PATH, DEFAULT_XH)?.trim()?.ifEmpty { DEFAULT_XH } ?: DEFAULT_XH,
             device = prefs.getString(KEY_DEVICE, "mobile")?.let { if (it == "tablet") "tablet" else "mobile" } ?: "mobile",
-            autoUpload = prefs.getBoolean(KEY_AUTO_UPLOAD, true),
+            autoUpload = prefs.getBoolean(KEY_AUTO_UPLOAD, false),
             maxUploadV4 = prefs.getInt(KEY_MAX_UPLOAD_V4, 10).coerceIn(1, 30),
             maxUploadV6 = prefs.getInt(KEY_MAX_UPLOAD_V6, 5).coerceIn(0, 15),
-            minSpeedMbps = prefs.getFloat(KEY_MIN_SPEED_MBPS, 1.0f).toDouble().coerceAtLeast(0.0)
+            minSpeedMbps = prefs.getFloat(KEY_MIN_SPEED_MBPS, 1.0f).toDouble().coerceAtLeast(0.0),
+            flclashBypassConfigured = prefs.getBoolean(KEY_FLCLASH_BYPASS, false),
+            ipv4OnlySaveData = prefs.getBoolean(KEY_IPV4_ONLY_SAVE_DATA, false)
         )
     }
 
@@ -150,7 +172,25 @@ object EdgeNodeReporter {
             .putInt(KEY_MAX_UPLOAD_V4, cfg.maxUploadV4.coerceIn(1, 30))
             .putInt(KEY_MAX_UPLOAD_V6, cfg.maxUploadV6.coerceIn(0, 15))
             .putFloat(KEY_MIN_SPEED_MBPS, cfg.minSpeedMbps.coerceAtLeast(0.0).toFloat())
+            .putBoolean(KEY_FLCLASH_BYPASS, cfg.flclashBypassConfigured)
+            .putBoolean(KEY_IPV4_ONLY_SAVE_DATA, cfg.ipv4OnlySaveData)
             .apply()
+    }
+
+    fun exportConfigToJson(cfg: Config): String {
+        return JSONObject().apply {
+            put("report_base", normalizeBaseUrl(cfg.reportBase))
+            put("auth_key", cfg.authKey.trim())
+            put("de_domain", cfg.deDomain.trim())
+            put("us_domain", cfg.usDomain.trim())
+            put("ws_path", cfg.wsPath.trim().ifEmpty { DEFAULT_WS })
+            put("xhttp_path", cfg.xhPath.trim().ifEmpty { DEFAULT_XH })
+            put("device", if (cfg.device == "tablet") "tablet" else "mobile")
+            put("auto_upload", cfg.autoUpload)
+            put("max_upload_v4", cfg.maxUploadV4.coerceIn(1, 30))
+            put("max_upload_v6", cfg.maxUploadV6.coerceIn(0, 15))
+            put("min_speed_mbps", cfg.minSpeedMbps.coerceAtLeast(0.0))
+        }.toString(2)
     }
 
     fun importConfigFromJson(context: Context, rawJson: String): Config {
@@ -164,6 +204,7 @@ object EdgeNodeReporter {
             wsPath = if (obj.has("ws_path")) obj.optString("ws_path").trim().ifEmpty { cur.wsPath } else cur.wsPath,
             xhPath = if (obj.has("xhttp_path")) obj.optString("xhttp_path").trim().ifEmpty { cur.xhPath } else cur.xhPath,
             device = if (obj.has("device")) (if (obj.optString("device") == "tablet") "tablet" else "mobile") else cur.device,
+            autoUpload = if (obj.has("auto_upload")) obj.optBoolean("auto_upload", cur.autoUpload) else cur.autoUpload,
             maxUploadV4 = if (obj.has("max_upload_v4")) obj.optInt("max_upload_v4", cur.maxUploadV4).coerceIn(1, 30) else cur.maxUploadV4,
             maxUploadV6 = if (obj.has("max_upload_v6")) obj.optInt("max_upload_v6", cur.maxUploadV6).coerceIn(0, 15) else cur.maxUploadV6,
             minSpeedMbps = if (obj.has("min_speed_mbps")) obj.optDouble("min_speed_mbps", cur.minSpeedMbps).coerceAtLeast(0.0) else cur.minSpeedMbps
@@ -240,23 +281,87 @@ object EdgeNodeReporter {
         } catch (_: Exception) {}
 
         // 2. Wi-Fi 或未命中 SIM 时直连国内纯 JSON 接口
+        return checkIpipNet(timeoutMs = 2000).isp
+    }
+
+    /**
+     * 1 秒假直连防呆自检：
+     * - VPN 开启且未勾「已配置 FlClash 绕过应用」：直接拦截
+     * - 开测前强制查 myip.ipip.net/json，若返回海外/WARP IP 则强拦截报错
+     */
+    fun verifyDirectConnection(context: Context, cfg: Config): DirectCheckResult {
+        val vpnOn = isVpnActive(context)
+        if (vpnOn && !cfg.flclashBypassConfigured) {
+            return DirectCheckResult(
+                ok = false,
+                errorMessage = "检测到 VPN/代理已开启，请先关闭 FlClash，或在调音配置中开启「已配置 FlClash 绕过应用」并把本应用加入绕过列表"
+            )
+        }
+        val ipip = checkIpipNet(timeoutMs = 1500)
+        if (!ipip.ok) {
+            // 若 VPN 开启但 1.5s 无法校验国内出口，为防污染云端库也做拦截
+            return if (vpnOn) {
+                DirectCheckResult(
+                    ok = false,
+                    errorMessage = "防呆拦截：VPN 开启状态下无法验证直连出口 (${ipip.errorMessage})，请检查 FlClash 绕过配置"
+                )
+            } else {
+                // 未开 VPN 时若接口偶发超时，降级用本地 SIM/基础检测放行
+                DirectCheckResult(ok = true, isp = detectIspLocalOnly(context), locationText = "直连(超时降级)")
+            }
+        }
+        return ipip
+    }
+
+    private fun detectIspLocalOnly(context: Context): String {
+        return try {
+            if (detectNetworkType(context) == "5g_cellular") {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                when (tm?.simOperator?.trim().orEmpty()) {
+                    "46003", "46005", "46011" -> "CT"
+                    "46001", "46006", "46009" -> "CU"
+                    "46000", "46002", "46004", "46007", "46008" -> "CM"
+                    else -> "UNKNOWN"
+                }
+            } else "UNKNOWN"
+        } catch (_: Exception) {
+            "UNKNOWN"
+        }
+    }
+
+    private fun checkIpipNet(timeoutMs: Int = 1500): DirectCheckResult {
         return try {
             val url = URL("https://myip.ipip.net/json")
             val conn = url.openConnection() as HttpURLConnection
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.2")
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.3")
             val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).readText()
-            val loc = JSONObject(body).optJSONObject("data")?.optJSONArray("location")
+            val data = JSONObject(body).optJSONObject("data")
+            val ip = data?.optString("ip", "").orEmpty()
+            val loc = data?.optJSONArray("location")
             if (loc != null && loc.length() > 0) {
-                val country = loc.optString(0, "")
-                val rest = (1 until loc.length()).joinToString(" ") { loc.optString(it, "") }
-                classifyIspText(rest, country)
+                val country = loc.optString(0, "").trim()
+                val rest = (1 until loc.length()).joinToString(" ") { loc.optString(it, "") }.trim()
+                val ccUpper = country.uppercase(Locale.US)
+                val isCn = ccUpper == "CN" || country == "中国"
+                val isp = classifyIspText(rest, country)
+                val locText = "$country $rest".trim()
+                if (!isCn) {
+                    DirectCheckResult(
+                        ok = false,
+                        isp = isp,
+                        locationText = locText,
+                        errorMessage = "防呆拦截：当前出口为海外/代理 IP（$ip · $locText），请确认已在 FlClash 绕过应用列表中勾选本应用！"
+                    )
+                } else {
+                    DirectCheckResult(ok = true, isp = isp, locationText = locText)
+                }
             } else {
-                "UNKNOWN"
+                DirectCheckResult(ok = false, errorMessage = "出口归属地解析异常")
             }
-        } catch (_: Exception) {
-            "UNKNOWN"
+        } catch (e: Exception) {
+            DirectCheckResult(ok = false, errorMessage = e.message ?: "请求超时")
         }
     }
 
@@ -406,7 +511,7 @@ object EdgeNodeReporter {
         return DualPortOutcome(ip = ip, ok = true, rtt443 = r443, rtt8443 = r8443, region = region, colo = colo)
     }
 
-    private fun probeCfSpeed500K(factory: SSLSocketFactory, ip: String, timeoutMs: Int = 5500): Double {
+    fun probeCfSpeedBytes(factory: SSLSocketFactory, ip: String, sizeBytes: Int = 500_000, timeoutMs: Int = 6500): Double {
         return try {
             Socket().use { raw ->
                 raw.connect(InetSocketAddress(InetAddress.getByName(ip), 443), timeoutMs)
@@ -416,7 +521,7 @@ object EdgeNodeReporter {
                     params.serverNames = listOf(SNIHostName("speed.cloudflare.com"))
                     ssl.sslParameters = params
                     ssl.startHandshake()
-                    val req = "GET /__down?bytes=500000 HTTP/1.1\r\nHost: speed.cloudflare.com\r\nUser-Agent: EdgeProbe-CFST/2.0\r\nConnection: close\r\n\r\n"
+                    val req = "GET /__down?bytes=$sizeBytes HTTP/1.1\r\nHost: speed.cloudflare.com\r\nUser-Agent: EdgeProbe-CFST/2.3\r\nConnection: close\r\n\r\n"
                     ssl.outputStream.write(req.toByteArray(StandardCharsets.US_ASCII))
                     ssl.outputStream.flush()
 
@@ -429,12 +534,122 @@ object EdgeNodeReporter {
                         total += n
                     }
                     val dt = max(0.05, (System.nanoTime() - t0) / 1_000_000_000.0)
-                    if (total < 50_000) 0.0 else round(((total * 8.0) / (dt * 1_000_000.0)) * 100.0) / 100.0
+                    val minValid = max(30_000L, (sizeBytes / 10L))
+                    if (total < minValid) 0.0 else round(((total * 8.0) / (dt * 1_000_000.0)) * 100.0) / 100.0
                 }
             }
         } catch (_: Exception) {
             0.0
         }
+    }
+
+    fun buildTrustAllSslFactory(): SSLSocketFactory = createTrustAllSslFactory()
+
+    /**
+     * 拉取云端候选池与坟场待复测列表（失败时返回空快照，不阻塞主流程）
+     */
+    suspend fun fetchCloudPoolSnapshot(context: Context): CloudPoolSnapshot = withContext(Dispatchers.IO) {
+        val cfg = loadConfig(context)
+        if (cfg.reportBase.isBlank() || cfg.authKey.isBlank()) return@withContext CloudPoolSnapshot()
+        return@withContext try {
+            val candUrl = URL("${cfg.reportBase}/candidates?key=${cfg.authKey}")
+            val conn = candUrl.openConnection() as HttpURLConnection
+            conn.connectTimeout = 6000
+            conn.readTimeout = 6000
+            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.3")
+            val raw = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).readText()
+            val json = JSONObject(raw)
+
+            val wsPath = json.optString("ws_path", cfg.wsPath).ifBlank { cfg.wsPath }
+            val xhPath = json.optString("xhttp_path", cfg.xhPath).ifBlank { cfg.xhPath }
+
+            val blocked1034List = mutableListOf<String>()
+            json.optJSONArray("blocked_1034")?.let { arr -> for (i in 0 until arr.length()) blocked1034List.add(arr.getString(i)) }
+            val blockedSlash24List = mutableListOf<String>()
+            json.optJSONArray("blocked_slash24")?.let { arr -> for (i in 0 until arr.length()) blockedSlash24List.add(arr.getString(i)) }
+            updateBlockedCache(blocked1034List, blockedSlash24List)
+
+            val v4 = mutableListOf<String>()
+            json.optJSONArray("ipv4")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val ip = arr.getString(i).trim()
+                    if (ip.isNotEmpty() && !isBlockedIpOrSlash24(ip)) v4.add(ip)
+                }
+            }
+            val v6 = mutableListOf<String>()
+            json.optJSONArray("ipv6")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val ip = arr.getString(i).trim()
+                    if (ip.isNotEmpty() && ip !in cachedBlockedIps) v6.add(ip)
+                }
+            }
+            val gy = mutableListOf<String>()
+            json.optJSONArray("graveyard_retry")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val gip = arr.getString(i).trim()
+                    if (gip.isNotEmpty() && !isBlockedIpOrSlash24(gip)) gy.add(gip)
+                }
+            }
+            CloudPoolSnapshot(
+                ipv4 = v4.distinct(),
+                ipv6 = v6.distinct(),
+                graveyardRetry = gy.distinct(),
+                wsPath = wsPath,
+                xhPath = xhPath,
+                libraryCount = v4.size + v6.size
+            )
+        } catch (_: Exception) {
+            CloudPoolSnapshot()
+        }
+    }
+
+    /**
+     * 公开优选源拉取（vps789 / wetest / hostmonit 等聚合去重，超时 3s 静默降级）
+     */
+    suspend fun fetchPublicOptimizedSeeds(includeIpv6: Boolean): List<String> = withContext(Dispatchers.IO) {
+        val urls = buildList {
+            add("https://vps789.com/openApi/cfIpTop20")
+            add("https://www.wetest.vip/api/cf2dns/get_cloudflare_ip?key=o1zrmHAF&type=v4")
+            add("https://api.hostmonit.com/get_optimization_ip")
+            if (includeIpv6) {
+                add("https://www.wetest.vip/api/cf2dns/get_cloudflare_ip?key=o1zrmHAF&type=v6")
+            }
+        }
+        val ipv4Regex = Regex("""\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b""")
+        val ipv6Regex = Regex("""\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b""")
+        val collected = LinkedHashSet<String>()
+        coroutineScope {
+            urls.map { u ->
+                async {
+                    try {
+                        val conn = URL(u).openConnection() as HttpURLConnection
+                        conn.connectTimeout = 3000
+                        conn.readTimeout = 3000
+                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 EdgeProbe-CFST/2.3")
+                        val text = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).readText()
+                        val list = mutableListOf<String>()
+                        ipv4Regex.findAll(text).forEach { m ->
+                            val ip = m.value
+                            if (!ip.startsWith("127.") && !ip.startsWith("0.") && !isBlockedIpOrSlash24(ip)) {
+                                list.add(ip)
+                            }
+                        }
+                        if (includeIpv6) {
+                            ipv6Regex.findAll(text).forEach { m ->
+                                val ip = m.value
+                                if (ip.contains(":") && ip !in cachedBlockedIps && (ip.startsWith("2400:") || ip.startsWith("2606:") || ip.startsWith("2803:") || ip.startsWith("2a06:"))) {
+                                    list.add(ip)
+                                }
+                            }
+                        }
+                        list
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten().forEach { collected.add(it) }
+        }
+        collected.toList()
     }
 
     private fun postReport(
@@ -470,6 +685,8 @@ object EdgeNodeReporter {
                 put("rtt_443", round(r.rtt443 * 10.0) / 10.0)
                 put("rtt_8443", round(r.rtt8443 * 10.0) / 10.0)
                 put("region", r.region)
+                put("colo", r.colo.ifEmpty { r.region })
+                put("speed_mbps", round(r.speedMbps * 100.0) / 100.0)
             })
         }
 
@@ -694,7 +911,7 @@ object EdgeNodeReporter {
                 topForSpeed.map { item ->
                     async {
                         spdSem.withPermit {
-                            item.speedMbps = probeCfSpeed500K(factory, item.ip)
+                            item.speedMbps = probeCfSpeedBytes(factory, item.ip, sizeBytes = 500_000, timeoutMs = 5500)
                             spdDone++
                             onProgress(spdDone, topForSpeed.size, item.ip, "Top IP 500KB 下载测速 ($spdDone/${topForSpeed.size})...")
                         }

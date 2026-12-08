@@ -64,10 +64,13 @@ fun SpeedTestApp(application: android.app.Application) {
     val progress by viewModel.progress.collectAsState()
     val results by viewModel.results.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
-    val useIpv6 by viewModel.useIpv6.collectAsState()
     val sortByLatency by viewModel.sortByLatency.collectAsState()
     val edgeConfig by viewModel.edgeConfig.collectAsState()
     val selectedIps by viewModel.selectedIps.collectAsState()
+    val probePreset by viewModel.probePreset.collectAsState()
+    val stage1Only by viewModel.stage1Only.collectAsState()
+    val coloFilter by viewModel.coloFilter.collectAsState()
+    val envBanner by viewModel.envBanner.collectAsState()
     val updateInfo by viewModel.updateInfo.collectAsState()
     val updateDownloading by viewModel.updateDownloading.collectAsState()
     val updateProgress by viewModel.updateProgress.collectAsState()
@@ -85,7 +88,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "Cloudflare Speed Test",
+                            text = "EdgeProbe CFST",
                             fontWeight = FontWeight.Bold,
                             fontSize = 18.sp
                         )
@@ -95,7 +98,7 @@ fun SpeedTestApp(application: android.app.Application) {
                             color = Color.White.copy(alpha = 0.22f)
                         ) {
                             Text(
-                                text = if (useIpv6) "IPv6" else "IPv4",
+                                text = "v2.3.0",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -147,6 +150,16 @@ fun SpeedTestApp(application: android.app.Application) {
                 .padding(padding)
                 .padding(12.dp)
         ) {
+            // 顶部一行环境状态条 + 调音入口
+            EnvStatusBar(
+                envBanner = envBanner,
+                isTesting = isTesting,
+                onRefresh = { viewModel.refreshEnvBanner() },
+                onOpenConfig = { showEdgeDialog = true }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             // 状态卡片
             StatusCard(
                 isTesting = isTesting,
@@ -154,9 +167,20 @@ fun SpeedTestApp(application: android.app.Application) {
                 statusMessage = statusMessage
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // 控制按钮栏
+            // 场景预设芯片（日常快速 / Wi-Fi 深度挖矿 / 仅先测延迟地区）
+            PresetBar(
+                isTesting = isTesting,
+                preset = probePreset,
+                stage1Only = stage1Only,
+                onSelectPreset = { viewModel.updateProbePreset(it) },
+                onToggleStage1Only = { viewModel.updateStage1Only(!stage1Only) }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 主控制按钮栏（单一主按钮「一键测速优选」+ 复制最佳 + 清空）
             ControlBar(
                 isTesting = isTesting,
                 hasResults = results.isNotEmpty(),
@@ -170,38 +194,33 @@ fun SpeedTestApp(application: android.app.Application) {
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // EdgeNode 云端池巡检 & 自动上报栏
-            EdgeNodeBar(
-                isTesting = isTesting,
-                edgeConfig = edgeConfig,
-                onCloudProbeClick = { viewModel.startCloudPoolProbe() },
-                onToggleDevice = {
-                    val nextDev = if (edgeConfig.device == "mobile") "tablet" else "mobile"
-                    viewModel.updateEdgeConfig(edgeConfig.copy(device = nextDev))
-                },
-                onToggleAutoUpload = {
-                    viewModel.updateEdgeConfig(edgeConfig.copy(autoUpload = !edgeConfig.autoUpload))
-                },
-                onOpenConfig = { showEdgeDialog = true }
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
             // 结果工作台 (撑满剩余高度)
+            val filteredResults = remember(results, coloFilter) {
+                if (coloFilter == "ALL") results else results.filter { it.regionCode.equals(coloFilter, ignoreCase = true) }
+            }
+            val availableColos = remember(results) {
+                results.map { it.regionCode.uppercase() }.filter { it.isNotBlank() }.groupingBy { it }.eachCount()
+                    .entries.sortedByDescending { it.value }.take(8).map { it.key }
+            }
             ResultsWorkspace(
-                results = results,
+                results = filteredResults,
+                totalResultCount = results.size,
+                availableColos = availableColos,
+                coloFilter = coloFilter,
                 selectedIps = selectedIps,
                 minSpeedMbps = edgeConfig.minSpeedMbps,
                 isTesting = isTesting,
                 sortByLatency = sortByLatency,
+                onSelectColo = { viewModel.updateColoFilter(it) },
                 onToggleSelect = { ip -> viewModel.toggleSelectIp(ip) },
                 onSelectAll = { viewModel.selectAllIps() },
                 onInvertSelect = { viewModel.invertSelectedIps() },
                 onClearSelect = { viewModel.clearSelectedIps() },
                 onSelectByMinSpeed = { viewModel.selectBySpeedThreshold(edgeConfig.minSpeedMbps) },
-                onSelectHighSpeed = { viewModel.selectBySpeedThreshold(2.0) },
+                onSelectHighSpeed = { viewModel.selectBySpeedThreshold(3.0) },
                 onSelectLowLatency = { viewModel.selectByLatency(250.0) },
                 onSelectTop10 = { viewModel.selectTopN(10) },
+                onTestSelectedBandwidth = { viewModel.testSelectedBandwidth() },
                 onUploadSelected = { viewModel.uploadSelectedIps() },
                 onToggleSort = { viewModel.updateSortByLatency(!sortByLatency) },
                 onExportClick = { showExportDialog = true },
@@ -243,6 +262,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 showEdgeDialog = false
             },
             onImportJson = { raw -> viewModel.importEdgeConfigJson(raw) },
+            onExportJson = { viewModel.exportEdgeConfigJson() },
             onDismiss = { showEdgeDialog = false }
         )
     }
@@ -343,6 +363,96 @@ fun StatusCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EnvStatusBar(
+    envBanner: String,
+    isTesting: Boolean,
+    onRefresh: () -> Unit,
+    onOpenConfig: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = Color(0xFFE8F5E9)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(enabled = !isTesting, onClick = onRefresh)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VerifiedUser,
+                    contentDescription = null,
+                    tint = Color(0xFF2E7D32),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = envBanner,
+                    fontSize = 12.sp,
+                    color = Color(0xFF1B5E20),
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onOpenConfig,
+                enabled = !isTesting,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(Icons.Default.Tune, contentDescription = "EdgeNode Config", tint = Color(0xFF2E7D32), modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PresetBar(
+    isTesting: Boolean,
+    preset: SpeedTestViewModel.ProbePreset,
+    stage1Only: Boolean,
+    onSelectPreset: (SpeedTestViewModel.ProbePreset) -> Unit,
+    onToggleStage1Only: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterChip(
+            selected = preset == SpeedTestViewModel.ProbePreset.FAST,
+            onClick = { onSelectPreset(SpeedTestViewModel.ProbePreset.FAST) },
+            enabled = !isTesting,
+            label = { Text("⚡ 日常快速 (云端+优选+新段)", fontSize = 11.sp, maxLines = 1) }
+        )
+        FilterChip(
+            selected = preset == SpeedTestViewModel.ProbePreset.DEEP_WIFI,
+            onClick = { onSelectPreset(SpeedTestViewModel.ProbePreset.DEEP_WIFI) },
+            enabled = !isTesting,
+            label = { Text("⛏ Wi-Fi深度挖矿 (260+追矿)", fontSize = 11.sp, maxLines = 1) }
+        )
+        FilterChip(
+            selected = stage1Only,
+            onClick = onToggleStage1Only,
+            enabled = !isTesting,
+            label = { Text("仅测延迟/地区", fontSize = 11.sp, maxLines = 1) }
+        )
+    }
+}
+
 @Composable
 fun ControlBar(
     isTesting: Boolean,
@@ -359,7 +469,7 @@ fun ControlBar(
     ) {
         Button(
             onClick = if (isTesting) onStopClick else onStartClick,
-            modifier = Modifier.weight(1.4f),
+            modifier = Modifier.weight(1.5f),
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (isTesting) Color(0xFFF44336) else Color(0xFF1976D2)
             )
@@ -370,7 +480,7 @@ fun ControlBar(
                 modifier = Modifier.size(18.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
-            Text(text = if (isTesting) "停止" else "开始测速", maxLines = 1)
+            Text(text = if (isTesting) "停止" else "一键测速优选", maxLines = 1)
         }
 
         OutlinedButton(
@@ -393,13 +503,18 @@ fun ControlBar(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ColumnScope.ResultsWorkspace(
     results: List<SpeedTestResult>,
+    totalResultCount: Int,
+    availableColos: List<String>,
+    coloFilter: String,
     selectedIps: Set<String>,
     minSpeedMbps: Double,
     isTesting: Boolean,
     sortByLatency: Boolean,
+    onSelectColo: (String) -> Unit,
     onToggleSelect: (String) -> Unit,
     onSelectAll: () -> Unit,
     onInvertSelect: () -> Unit,
@@ -408,6 +523,7 @@ fun ColumnScope.ResultsWorkspace(
     onSelectHighSpeed: () -> Unit,
     onSelectLowLatency: () -> Unit,
     onSelectTop10: () -> Unit,
+    onTestSelectedBandwidth: () -> Unit,
     onUploadSelected: () -> Unit,
     onToggleSort: () -> Unit,
     onExportClick: () -> Unit,
@@ -429,7 +545,7 @@ fun ColumnScope.ResultsWorkspace(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "测速结果 (${results.size})",
+                    text = if (coloFilter == "ALL") "测速结果 (${results.size})" else "结果 (${results.size}/$totalResultCount)",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -439,13 +555,22 @@ fun ColumnScope.ResultsWorkspace(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (selectedIps.isNotEmpty()) {
-                        FilledTonalButton(
+                        OutlinedButton(
+                            onClick = onTestSelectedBandwidth,
+                            enabled = !isTesting,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("测带宽", fontSize = 11.sp, maxLines = 1)
+                        }
+                        Button(
                             onClick = onUploadSelected,
                             enabled = !isTesting,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Text("上传所选(${selectedIps.size})", fontSize = 11.sp, maxLines = 1)
+                            Text("上传(${selectedIps.size})", fontSize = 11.sp, maxLines = 1)
                         }
                     }
 
@@ -482,7 +607,30 @@ fun ColumnScope.ResultsWorkspace(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            if (results.isNotEmpty()) {
+            if (results.isNotEmpty() || totalResultCount > 0) {
+                if (availableColos.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = coloFilter == "ALL",
+                            onClick = { onSelectColo("ALL") },
+                            label = { Text("全部地区", fontSize = 11.sp) }
+                        )
+                        availableColos.forEach { colo ->
+                            FilterChip(
+                                selected = coloFilter.equals(colo, ignoreCase = true),
+                                onClick = { onSelectColo(if (coloFilter.equals(colo, ignoreCase = true)) "ALL" else colo) },
+                                label = { Text(colo, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -490,12 +638,12 @@ fun ColumnScope.ResultsWorkspace(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    BatchActionChip("全选", enabled = !isTesting, onClick = onSelectAll)
-                    BatchActionChip("反选", enabled = !isTesting, onClick = onInvertSelect)
-                    BatchActionChip("≥${String.format("%.1f", minSpeedMbps)}M", enabled = !isTesting, onClick = onSelectByMinSpeed)
-                    BatchActionChip("≥2M高速", enabled = !isTesting, onClick = onSelectHighSpeed)
+                    BatchActionChip("一键勾选达标(≥${String.format("%.1f", minSpeedMbps)}M)", enabled = !isTesting, onClick = onSelectByMinSpeed)
+                    BatchActionChip("≥3M高速", enabled = !isTesting, onClick = onSelectHighSpeed)
                     BatchActionChip("<250ms", enabled = !isTesting, onClick = onSelectLowLatency)
                     BatchActionChip("Top10", enabled = !isTesting, onClick = onSelectTop10)
+                    BatchActionChip("全选", enabled = !isTesting, onClick = onSelectAll)
+                    BatchActionChip("反选", enabled = !isTesting, onClick = onInvertSelect)
                     if (selectedIps.isNotEmpty()) {
                         BatchActionChip("清空(${selectedIps.size})", enabled = !isTesting, onClick = onClearSelect)
                     }
@@ -653,7 +801,8 @@ fun EnhancedSettingsDialog(
     val downloadDuration by viewModel.downloadDuration.collectAsState()
     val useProxy by viewModel.useProxy.collectAsState()
     val proxyUrl by viewModel.proxyUrl.collectAsState()
-    val useIpv6 by viewModel.useIpv6.collectAsState()
+    val edgeConfig by viewModel.edgeConfig.collectAsState()
+    val steadySizeMb by viewModel.steadySizeMb.collectAsState()
     val useSpecifiedIpSegments by viewModel.useSpecifiedIpSegments.collectAsState()
     val availableIpSegments by viewModel.availableIpSegments.collectAsState()
     val selectedSpecifiedIpSegments by viewModel.selectedSpecifiedIpSegments.collectAsState()
@@ -875,14 +1024,36 @@ fun EnhancedSettingsDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(text = "仅测 IPv6 (关闭则仅测 IPv4)", fontSize = 14.sp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(text = "仅测 IPv4（省流）", fontSize = 14.sp)
+                                Text(text = "关闭时自动探测公网 IPv6 并双栈同测", fontSize = 11.sp, color = Color.Gray)
+                            }
                             Switch(
-                                checked = useIpv6,
+                                checked = edgeConfig.ipv4OnlySaveData,
                                 onCheckedChange = {
-                                    viewModel.updateUseIpv6(it)
-                                    viewModel.loadLocalIpRanges()
+                                    viewModel.updateEdgeConfig(edgeConfig.copy(ipv4OnlySaveData = it))
                                 }
                             )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(text = "第 3b 级稳态复测包大小", fontSize = 14.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(
+                                    selected = steadySizeMb == 1,
+                                    onClick = { viewModel.updateSteadySizeMb(1) },
+                                    label = { Text("1MB", fontSize = 12.sp) }
+                                )
+                                FilterChip(
+                                    selected = steadySizeMb == 2,
+                                    onClick = { viewModel.updateSteadySizeMb(2) },
+                                    label = { Text("2MB", fontSize = 12.sp) }
+                                )
+                            }
                         }
 
                         Row(
@@ -922,7 +1093,7 @@ fun EnhancedSettingsDialog(
                                         onClick = { showSpecifiedSegmentsDialog = true },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text(text = if (useIpv6) "选择 IPv6 IP 段" else "选择 IPv4 IP 段")
+                                        Text(text = "选择指定 IP 段")
                                     }
                                 }
                             }
@@ -1095,7 +1266,7 @@ fun EnhancedSettingsDialog(
 
     if (showSpecifiedSegmentsDialog) {
         SpecifiedSegmentsDialog(
-            title = if (useIpv6) "选择 IPv6 IP 段" else "选择 IPv4 IP 段",
+            title = "选择指定 IP 段",
             segments = availableIpSegments,
             selectedSegments = selectedSpecifiedIpSegments,
             onToggleSegment = viewModel::toggleSpecifiedIpSegment,
@@ -1524,68 +1695,11 @@ fun HistoryDialog(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EdgeNodeBar(
-    isTesting: Boolean,
-    edgeConfig: EdgeNodeReporter.Config,
-    onCloudProbeClick: () -> Unit,
-    onToggleDevice: () -> Unit,
-    onToggleAutoUpload: () -> Unit,
-    onOpenConfig: () -> Unit
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(8.dp),
-        color = Color(0xFFE8F5E9)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Button(
-                onClick = onCloudProbeClick,
-                enabled = !isTesting,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.weight(1.25f)
-            ) {
-                Text("☁ 云端池巡检", fontSize = 12.sp, maxLines = 1)
-            }
-
-            OutlinedButton(
-                onClick = onToggleDevice,
-                enabled = !isTesting,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text(if (edgeConfig.device == "tablet") "平板" else "手机", fontSize = 12.sp, maxLines = 1)
-            }
-
-            FilterChip(
-                selected = edgeConfig.autoUpload,
-                onClick = onToggleAutoUpload,
-                enabled = !isTesting,
-                label = { Text(if (edgeConfig.autoUpload) "自动上报" else "不上报", fontSize = 11.sp, maxLines = 1) }
-            )
-
-            IconButton(
-                onClick = onOpenConfig,
-                enabled = !isTesting,
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(Icons.Default.Tune, contentDescription = "EdgeNode Config", tint = Color(0xFF2E7D32))
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
 fun EdgeNodeConfigDialog(
     config: EdgeNodeReporter.Config,
     onSave: (EdgeNodeReporter.Config) -> Unit,
     onImportJson: (String) -> Boolean,
+    onExportJson: () -> String,
     onDismiss: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -1598,29 +1712,54 @@ fun EdgeNodeConfigDialog(
     var xhPath by remember(config) { mutableStateOf(config.xhPath) }
     var device by remember(config) { mutableStateOf(config.device) }
     var autoUpload by remember(config) { mutableStateOf(config.autoUpload) }
+    var flclashBypass by remember(config) { mutableStateOf(config.flclashBypassConfigured) }
     var maxV4Text by remember(config) { mutableStateOf(config.maxUploadV4.toString()) }
     var maxV6Text by remember(config) { mutableStateOf(config.maxUploadV6.toString()) }
     var minSpeedText by remember(config) { mutableStateOf(config.minSpeedMbps.toString()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("EdgeNode 上报配置", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        title = { Text("EdgeNode 与绕过配置", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
-                FilledTonalButton(
-                    onClick = {
-                        val txt = clipboardManager.getText()?.text?.toString().orEmpty()
-                        if (txt.isBlank()) {
-                            Toast.makeText(context, "剪贴板为空，请先复制配置 JSON", Toast.LENGTH_SHORT).show()
-                        } else if (onImportJson(txt)) {
-                            Toast.makeText(context, "配置 JSON 导入并保存成功！", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "剪贴板不是有效的配置 JSON", Toast.LENGTH_SHORT).show()
-                        }
-                    },
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilledTonalButton(
+                        onClick = {
+                            val txt = clipboardManager.getText()?.text?.toString().orEmpty()
+                            if (txt.isBlank()) {
+                                Toast.makeText(context, "剪贴板为空，请先复制配置 JSON", Toast.LENGTH_SHORT).show()
+                            } else if (onImportJson(txt)) {
+                                Toast.makeText(context, "配置 JSON 导入并保存成功！", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "剪贴板不是有效的配置 JSON", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    ) {
+                        Text("📋 导入 JSON", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(onExportJson()))
+                            Toast.makeText(context, "当前配置 JSON 已复制到剪贴板！", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    ) {
+                        Text("📤 导出 JSON", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("📋 从剪贴板一键导入配置 JSON", fontSize = 12.sp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("已配置 FlClash 绕过应用", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("允许 VPN 开启时直连测速（开测前 1s 自动校验出口）", fontSize = 11.sp, color = Color.Gray)
+                    }
+                    Switch(checked = flclashBypass, onCheckedChange = { flclashBypass = it })
                 }
                 OutlinedTextField(
                     value = baseUrl,
@@ -1720,7 +1859,9 @@ fun EdgeNodeConfigDialog(
                         autoUpload = autoUpload,
                         maxUploadV4 = (maxV4Text.toIntOrNull() ?: 10).coerceIn(1, 30),
                         maxUploadV6 = (maxV6Text.toIntOrNull() ?: 5).coerceIn(0, 15),
-                        minSpeedMbps = (minSpeedText.toDoubleOrNull() ?: 1.0).coerceAtLeast(0.0)
+                        minSpeedMbps = (minSpeedText.toDoubleOrNull() ?: 1.0).coerceAtLeast(0.0),
+                        flclashBypassConfigured = flclashBypass,
+                        ipv4OnlySaveData = config.ipv4OnlySaveData
                     )
                 )
             }) { Text("保存") }
@@ -1784,16 +1925,15 @@ fun HelpGuideDialog(onDismiss: () -> Unit) {
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("1. 两种测速模式", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
-                Text("• 蓝色「开始测速」：CFST 全网扫段，从 Cloudflare CIDR 段随机抽样挖全新高速 IP（有公网 IPv6 自动双栈同测，无则跳过），测完自动做 443 WS + 8443 XHTTP 校验并上传。", fontSize = 12.sp)
-                Text("• 绿色「☁ 云端池巡检」：拉取云端 35 个当前候选 + 15 个坟场待复测 IP，十几秒快速体检并将恢复的 IP 救活上报。", fontSize = 12.sp)
+                Text("1. 四级漏斗一键优选 (v2.3.0)", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
+                Text("• 融合云端池巡检、坟场复活、公开优选与新段抽样，自动探测公网 IPv6 双栈同测。", fontSize = 12.sp)
+                Text("• 「日常快速」适合平时补池；「Wi-Fi 深度挖矿」会抽样 260+ 候选并触发活矿脉 /24 追矿。", fontSize = 12.sp)
 
-                Text("2. 手动选择 & 数量设置", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
-                Text("• 勾选列表左侧复选框后，点击「上传所选(N)」可手动将你看中的 IP 校验并上传云端。", fontSize = 12.sp)
-                Text("• 点右上角 ⚙️ 可改「测试数量」「下载测速数量」「测速时长」等；点绿色栏调音图标可改「上传 IPv4/IPv6 上限」。", fontSize = 12.sp)
+                Text("2. 地区筛选 & 可控上报", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
+                Text("• 可按 Colo 地区过滤或点「一键勾选达标」，确认微调后点「上传(N)」执行双端口核验并同步云端。", fontSize = 12.sp)
 
-                Text("3. 注意事项", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
-                Text("• 测速前请先暂停 Clash / FlClash 等代理软件，否则测速流量会进代理导致延迟与速率失真。", fontSize = 12.sp)
+                Text("3. FlClash 物理隔离防呆", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
+                Text("• 在 FlClash「绕过应用列表」勾选本应用后，可在调音设置打开「已配置 FlClash 绕过应用」，无需关代理即可安全直连洗池（开测前 1s 会自动校验真实出口）。", fontSize = 12.sp)
             }
         },
         confirmButton = {
