@@ -67,6 +67,9 @@ object EdgeNodeReporter {
     @Volatile
     private var cachedBlockedSlash24Prefixes: Set<String> = emptySet()
 
+    @Volatile
+    private var lastVerifiedIsp: String = "UNKNOWN"
+
     fun ipToSlash24Prefix(ip: String): String {
         if (ip.isBlank() || ip.contains(":")) return ""
         val parts = ip.trim().split(".")
@@ -93,6 +96,11 @@ object EdgeNodeReporter {
         if (ip in cachedBlockedIps) return true
         val prefix = ipToSlash24Prefix(ip)
         return prefix.isNotEmpty() && prefix in cachedBlockedSlash24Prefixes
+    }
+
+    fun isBlockedSlash24Prefix(prefix: String): Boolean {
+        val clean = prefix.trim().substringBefore("/")
+        return clean.isNotEmpty() && clean in cachedBlockedSlash24Prefixes
     }
 
     data class Config(
@@ -307,10 +315,56 @@ object EdgeNodeReporter {
                 )
             } else {
                 // 未开 VPN 时若接口偶发超时，降级用本地 SIM/基础检测放行
-                DirectCheckResult(ok = true, isp = detectIspLocalOnly(context), locationText = "直连(超时降级)")
+                val localIsp = detectIspLocalOnly(context)
+                if (localIsp != "UNKNOWN") lastVerifiedIsp = localIsp
+                DirectCheckResult(ok = true, isp = localIsp, locationText = "直连(超时降级)")
             }
         }
+        // 规则模式防呆：Clash GEOIP,CN,DIRECT 会让 myip.ipip.net 返回国内 IP，
+        // 必须追加校验海外域名 speed.cloudflare.com/cdn-cgi/trace 确认是否也走物理直连
+        if (vpnOn) {
+            val cfTrace = checkCfTraceDirect(timeoutMs = 1500)
+            if (!cfTrace.first) {
+                return DirectCheckResult(
+                    ok = false,
+                    isp = ipip.isp,
+                    locationText = ipip.locationText,
+                    errorMessage = cfTrace.second
+                )
+            }
+        }
+        if (ipip.isp != "UNKNOWN") {
+            lastVerifiedIsp = ipip.isp
+        }
         return ipip
+    }
+
+    private fun checkCfTraceDirect(timeoutMs: Int = 1500): Pair<Boolean, String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("https://speed.cloudflare.com/cdn-cgi/trace").openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("User-Agent", "EdgeProbe-CFST/2.3")
+            }
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            val map = body.lines().filter { "=" in it }.associate {
+                it.substringBefore("=").trim() to it.substringAfter("=").trim()
+            }
+            val loc = map["loc"].orEmpty().uppercase(Locale.US)
+            val warp = map["warp"].orEmpty().lowercase(Locale.US)
+            val ip = map["ip"].orEmpty()
+            if (warp == "on" || warp == "plus" || (loc.isNotEmpty() && loc != "CN")) {
+                false to "防呆拦截：规则模式下海外流量已进入代理/WARP（出口 $ip · loc=$loc · warp=$warp），请在 FlClash「绕过应用列表」勾选本应用！"
+            } else {
+                true to "ok"
+            }
+        } catch (_: Exception) {
+            // 国内直连访问 speed.cloudflare.com 偶发 SNI/超时时，若 VPN 开启仍不放行无法核验的规则模式
+            false to "防呆拦截：VPN 开启且无法确认海外域名是否绕过代理，请确认已在 FlClash 绕过应用列表勾选本应用"
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun detectIspLocalOnly(context: Context): String {
@@ -330,13 +384,15 @@ object EdgeNodeReporter {
     }
 
     private fun checkIpipNet(timeoutMs: Int = 1500): DirectCheckResult {
+        var conn: HttpURLConnection? = null
         return try {
             val url = URL("https://myip.ipip.net/json")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
-            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.3")
-            val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).readText()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("User-Agent", "EdgeProbe-CFST/2.3")
+            }
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
             val data = JSONObject(body).optJSONObject("data")
             val ip = data?.optString("ip", "").orEmpty()
             val loc = data?.optJSONArray("location")
@@ -362,6 +418,8 @@ object EdgeNodeReporter {
             }
         } catch (e: Exception) {
             DirectCheckResult(ok = false, errorMessage = e.message ?: "请求超时")
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -526,9 +584,10 @@ object EdgeNodeReporter {
                     ssl.outputStream.flush()
 
                     val t0 = System.nanoTime()
+                    val deadlineNs = t0 + (timeoutMs.toLong() * 2L) * 1_000_000L
                     var total = 0L
                     val buf = ByteArray(16384)
-                    while (true) {
+                    while (System.nanoTime() < deadlineNs) {
                         val n = ssl.inputStream.read(buf)
                         if (n <= 0) break
                         total += n
@@ -815,7 +874,8 @@ object EdgeNodeReporter {
         val dropMsg = if (droppedCnt > 0) " (剔除${droppedCnt}个<${cfg.minSpeedMbps}Mbps)" else ""
         onStatus("正在自动上报 ${v4Ok.size} IPv4 / ${v6Ok.size} IPv6$dropMsg ...")
         val net = detectNetworkType(context)
-        val isp = detectIsp(context)
+        val detectedIsp = detectIsp(context)
+        val isp = if (detectedIsp != "UNKNOWN") detectedIsp else lastVerifiedIsp
         val resp = postReport(cfg, net, isp, v4Ok, v6Ok, failed, candidates.size)
         "双端口通过 ${v4Ok.size + v6Ok.size}/${candidates.size} [isp=$isp]$dropMsg -> $resp"
     }
@@ -923,7 +983,8 @@ object EdgeNodeReporter {
 
         val (filteredV4, droppedCnt) = filterByMinSpeed(v4Ok, cfg.minSpeedMbps)
         val net = detectNetworkType(context)
-        val isp = detectIsp(context)
+        val detectedIsp = detectIsp(context)
+        val isp = if (detectedIsp != "UNKNOWN") detectedIsp else lastVerifiedIsp
         val respMsg = if (cfg.autoUpload) {
             onProgress(1, 1, "", "正在自动上报云端...")
             postReport(cfg, net, isp, filteredV4, v6Ok, failed, ipList.size)

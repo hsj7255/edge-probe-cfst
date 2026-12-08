@@ -845,7 +845,7 @@ fun EnhancedSettingsDialog(
                         testCountText = "100"
                         pingCountText = "3"
                         maxConcurrentPingsText = "8"
-                        downloadTestCountText = "20"
+                        downloadTestCountText = "30"
                         downloadDurationText = "10"
                         speedLimitText = "0.0"
                         latencyLimitText = "0.0"

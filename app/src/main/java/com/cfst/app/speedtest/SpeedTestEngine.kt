@@ -572,7 +572,7 @@ class SpeedTestEngine {
                 // Stage 2: 全量 300KB 轻量带宽摸底
                 val factory = EdgeNodeReporter.buildTrustAllSslFactory()
                 val v4Items = aliveItems.filter { !it.ip.contains(":") }.toMutableList()
-                val v6Items = aliveItems.filter { it.ip.contains(":") }.take(10).toMutableList()
+                val v6Items = aliveItems.filter { it.ip.contains(":") }.toMutableList()
                 val stage2Targets = v4Items + v6Items
                 val dlSem = Semaphore(config.maxConcurrentDownloads.coerceAtLeast(1))
                 val s2Done = AtomicInteger(0)
@@ -600,7 +600,11 @@ class SpeedTestEngine {
                 // Stage 3a: Wi-Fi 模式下对 >= 4.0 Mbps 活矿脉 /24 当场追矿
                 if (config.enableHotChase && v4Items.isNotEmpty()) {
                     val hotSeeds = v4Items.filter { it.speedMbps >= 4.0 }.sortedByDescending { it.speedMbps }
-                    val hotPrefixes = hotSeeds.map { EdgeNodeReporter.ipToSlash24Prefix(it.ip) }.filter { it.isNotEmpty() }.distinct().take(3)
+                    val hotPrefixes = hotSeeds
+                        .map { EdgeNodeReporter.ipToSlash24Prefix(it.ip) }
+                        .filter { it.isNotEmpty() && !EdgeNodeReporter.isBlockedSlash24Prefix(it) }
+                        .distinct()
+                        .take(3)
                     if (hotPrefixes.isNotEmpty()) {
                         val chaseCidrs = IpRangeParser.parseIpFile(hotPrefixes.joinToString("\n") { "$it.0/24" })
                         val chaseIps = sampleFromRanges(chaseCidrs, random, testedIps, (hotPrefixes.size * 4).coerceAtMost(12), shouldStop)
@@ -610,13 +614,16 @@ class SpeedTestEngine {
                                 chaseIps.map { cip ->
                                     async {
                                         if (shouldStop.get()) return@async null
-                                        pingSem.withPermit {
+                                        val pingPair = pingSem.withPermit {
+                                            if (shouldStop.get()) return@withPermit null
                                             val pr = TcpPingTest.ping(ip = cip, port = 443, count = 2, timeoutMs = config.pingTimeout)
-                                            if (pr.received > 0) {
-                                                val colo = CloudflareTrace.getRegionCode(cip)
-                                                val spd = EdgeNodeReporter.probeCfSpeedBytes(factory, cip, sizeBytes = 300_000, timeoutMs = 5500)
-                                                FunnelItem(cip, pr.sent, pr.received, pr.packetLoss, pr.avgLatency, colo, spd)
-                                            } else null
+                                            if (pr.received > 0) pr else null
+                                        } ?: return@async null
+                                        dlSem.withPermit {
+                                            if (shouldStop.get()) return@withPermit null
+                                            val colo = CloudflareTrace.getRegionCode(cip)
+                                            val spd = EdgeNodeReporter.probeCfSpeedBytes(factory, cip, sizeBytes = 300_000, timeoutMs = 5500)
+                                            FunnelItem(cip, pingPair.sent, pingPair.received, pingPair.packetLoss, pingPair.avgLatency, colo, spd)
                                         }
                                     }
                                 }.awaitAll().filterNotNull()
@@ -631,16 +638,28 @@ class SpeedTestEngine {
                     return@withContext
                 }
 
-                // Stage 3b: 按门槛初筛 + Top 稳态 1MB/2MB 复测 + 门槛二次淘汰
+                // Stage 3b: 按门槛初筛 + Top 稳态 1MB/2MB 复测 + 门槛二次淘汰（同时保留全量已测候选供地区筛选与补测）
                 val v4Sorted = v4Items.sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
                 val minSpd = config.minSpeedMbps
-                val v4Candidates = if (minSpd > 0.0 && v4Sorted.isNotEmpty()) {
+                val v4Candidates: List<FunnelItem>
+                val v4Tail: List<FunnelItem>
+                if (minSpd > 0.0 && v4Sorted.isNotEmpty()) {
                     val passed = v4Sorted.filter { it.speedMbps >= minSpd }
-                    if (passed.isNotEmpty()) passed else v4Sorted.take(4)
-                } else v4Sorted
+                    if (passed.isNotEmpty()) {
+                        v4Candidates = passed
+                        v4Tail = v4Sorted.filter { it.speedMbps < minSpd }
+                    } else {
+                        v4Candidates = v4Sorted.take(4)
+                        v4Tail = v4Sorted.drop(4)
+                    }
+                } else {
+                    v4Candidates = v4Sorted
+                    v4Tail = emptyList()
+                }
 
                 val steadyV4 = v4Candidates.take(config.steadyTopN.coerceIn(4, 24))
-                val steadyV6 = v6Items.sortedByDescending { it.speedMbps }.take(4)
+                val v6Sorted = v6Items.sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
+                val steadyV6 = v6Sorted.take(4)
                 val steadyTargets = steadyV4 + steadyV6
                 val steadyLabel = if (config.steadyBytes >= 2_000_000) "2MB" else "1MB"
 
@@ -667,22 +686,41 @@ class SpeedTestEngine {
                     }
                 }
 
-                // 二次淘汰：断流降权，低于 minSpeedMbps 淘汰（全灭时保底留前 4 个）
+                // 二次淘汰：断流降权并置后，低于 minSpeedMbps 的淘汰项与 v4Tail 一并保留在列表尾部（全灭时保底留前 4 个）
+                val stalledV4 = steadyV4.filter { it.stalledSteady }.onEach { it.speedMbps = 0.0 }
                 val nonStalledV4 = steadyV4.filter { !it.stalledSteady }
-                val qualifiedV4 = if (nonStalledV4.isNotEmpty()) {
+                val qualifiedV4: List<FunnelItem>
+                val droppedSteadyV4: List<FunnelItem>
+                if (nonStalledV4.isNotEmpty()) {
                     val sortedNonStalled = nonStalledV4.sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
                     if (minSpd > 0.0) {
                         val passed2 = sortedNonStalled.filter { it.speedMbps >= minSpd }
-                        if (passed2.isNotEmpty()) passed2 else sortedNonStalled.take(4)
-                    } else sortedNonStalled
+                        val low2 = sortedNonStalled.filter { it.speedMbps < minSpd }
+                        if (passed2.isNotEmpty()) {
+                            qualifiedV4 = passed2
+                            droppedSteadyV4 = low2 + stalledV4
+                        } else {
+                            qualifiedV4 = sortedNonStalled.take(4)
+                            droppedSteadyV4 = sortedNonStalled.drop(4) + stalledV4
+                        }
+                    } else {
+                        qualifiedV4 = sortedNonStalled
+                        droppedSteadyV4 = stalledV4
+                    }
                 } else {
-                    steadyV4
+                    qualifiedV4 = steadyV4
+                    droppedSteadyV4 = emptyList()
                 }
+
+                val remainingCandidatesV4 = v4Candidates.drop(steadyV4.size)
+                val allV4Ordered = qualifiedV4 + remainingCandidatesV4 + droppedSteadyV4 + v4Tail
 
                 val qualifiedV6 = steadyV6.filter { !it.stalledSteady || steadyV6.all { x -> x.stalledSteady } }
                     .sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
+                val remainingV6 = v6Sorted.filter { it !in qualifiedV6 }
+                val allV6Ordered = qualifiedV6 + remainingV6
 
-                finalList.addAll((qualifiedV4 + qualifiedV6).map { it.toResult() })
+                finalList.addAll((allV4Ordered + allV6Ordered).map { it.toResult() })
             }
         } finally {
             isRunning.set(false)
