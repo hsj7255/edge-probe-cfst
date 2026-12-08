@@ -255,6 +255,9 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
     private val _steadySizeMb = MutableStateFlow(1)
     val steadySizeMb: StateFlow<Int> = _steadySizeMb.asStateFlow()
 
+    private val _useMBps = MutableStateFlow(false)
+    val useMBps: StateFlow<Boolean> = _useMBps.asStateFlow()
+
     // App 内更新检查与下载安装状态
     private val _updateInfo = MutableStateFlow<AppUpdater.UpdateInfo?>(null)
     val updateInfo: StateFlow<AppUpdater.UpdateInfo?> = _updateInfo.asStateFlow()
@@ -317,6 +320,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         private const val PREF_ENABLE_TARGET_PROBE = "pref_enable_target_probe"
         private const val PREF_TARGET_DOMAIN = "pref_target_domain"
         private const val PREF_TARGET_WS_PATH = "pref_target_ws_path"
+        private const val PREF_USE_MBPS = "pref_use_mbps"
         
         /**
          * ViewModel Factory
@@ -359,6 +363,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                 _enableTargetProbe.value = prefs.getBoolean(PREF_ENABLE_TARGET_PROBE, _edgeConfig.value.deDomain.isNotBlank())
                 _targetDomain.value = prefs.getString(PREF_TARGET_DOMAIN, _edgeConfig.value.deDomain) ?: _edgeConfig.value.deDomain
                 _targetWsPath.value = prefs.getString(PREF_TARGET_WS_PATH, _edgeConfig.value.wsPath) ?: _edgeConfig.value.wsPath
+                _useMBps.value = prefs.getBoolean(PREF_USE_MBPS, false)
             } catch (e: Exception) {
                 // 忽略读取错误
             }
@@ -473,6 +478,12 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
 
     fun updateSteadySizeMb(mb: Int) {
         _steadySizeMb.value = if (mb >= 2) 2 else 1
+    }
+
+    fun toggleSpeedUnit() {
+        val next = !_useMBps.value
+        _useMBps.value = next
+        savePref { it.putBoolean(PREF_USE_MBPS, next) }
     }
 
     fun refreshEnvBanner() {
@@ -603,15 +614,20 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         _selectedIps.value = visibleResultsPool().map { it.ipAddress }.filter { it !in cur }.toSet()
     }
 
-    fun selectByCriteria(minMbps: Double?, maxLatencyMs: Double?) {
+    fun selectByCriteria(minInputSpeed: Double?, maxLatencyMs: Double?) {
         val pool = visibleResultsPool()
+        val isMBps = _useMBps.value
+        val minMbps = if (minInputSpeed != null && minInputSpeed > 0.0) {
+            if (isMBps) minInputSpeed * 8.0 else minInputSpeed
+        } else null
         val matched = pool.filter { item ->
-            val spdOk = minMbps == null || minMbps <= 0.0 || item.speedMbps >= minMbps
+            val spdOk = minMbps == null || item.speedMbps >= minMbps
             val latOk = maxLatencyMs == null || maxLatencyMs <= 0.0 || (item.avgLatency > 0 && item.avgLatency <= maxLatencyMs)
             spdOk && latOk
         }.map { it.ipAddress }.toSet()
         _selectedIps.value = matched
-        val spdLabel = if (minMbps != null && minMbps > 0.0) "≥${String.format("%.1f", minMbps)}Mbps" else "不限速"
+        val unitLabel = if (isMBps) "MB/s" else "Mbps"
+        val spdLabel = if (minInputSpeed != null && minInputSpeed > 0.0) "≥${String.format("%.2f", minInputSpeed)}$unitLabel" else "不限速"
         val latLabel = if (maxLatencyMs != null && maxLatencyMs > 0.0) "≤${maxLatencyMs.toInt()}ms" else "不限延迟"
         _statusMessage.value = "按 [$spdLabel · $latLabel] 选中 ${matched.size}/${pool.size} 个 IP"
     }

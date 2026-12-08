@@ -71,6 +71,7 @@ fun SpeedTestApp(application: android.app.Application) {
     val stage1Only by viewModel.stage1Only.collectAsState()
     val coloFilter by viewModel.coloFilter.collectAsState()
     val envBanner by viewModel.envBanner.collectAsState()
+    val useMBps by viewModel.useMBps.collectAsState()
     val updateInfo by viewModel.updateInfo.collectAsState()
     val updateDownloading by viewModel.updateDownloading.collectAsState()
     val updateProgress by viewModel.updateProgress.collectAsState()
@@ -211,6 +212,8 @@ fun SpeedTestApp(application: android.app.Application) {
                 minSpeedMbps = edgeConfig.minSpeedMbps,
                 isTesting = isTesting,
                 sortByLatency = sortByLatency,
+                useMBps = useMBps,
+                onToggleUnit = { viewModel.toggleSpeedUnit() },
                 onSelectColo = { viewModel.updateColoFilter(it) },
                 onToggleSelect = { ip -> viewModel.toggleSelectIp(ip) },
                 onSelectAll = { viewModel.selectAllIps() },
@@ -515,6 +518,8 @@ fun ColumnScope.ResultsWorkspace(
     minSpeedMbps: Double,
     isTesting: Boolean,
     sortByLatency: Boolean,
+    useMBps: Boolean,
+    onToggleUnit: () -> Unit,
     onSelectColo: (String) -> Unit,
     onToggleSelect: (String) -> Unit,
     onSelectAll: () -> Unit,
@@ -541,16 +546,43 @@ fun ColumnScope.ResultsWorkspace(
                 .fillMaxSize()
                 .padding(12.dp)
         ) {
+            var showSpeedGuide by remember { mutableStateOf(false) }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = if (coloFilter == "ALL") "测速结果 (${results.size})" else "结果 (${results.size}/$totalResultCount)",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = if (coloFilter == "ALL") "测速结果 (${results.size})" else "结果 (${results.size}/$totalResultCount)",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFE3F2FD),
+                        modifier = Modifier.clickable { onToggleUnit() }
+                    ) {
+                        Text(
+                            text = if (useMBps) "MB/s ⇄" else "Mbps ⇄",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF1976D2),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { showSpeedGuide = true },
+                        modifier = Modifier.size(22.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.HelpOutline,
+                            contentDescription = "网速体感标准",
+                            tint = Color(0xFF1976D2),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -634,7 +666,10 @@ fun ColumnScope.ResultsWorkspace(
                     Spacer(modifier = Modifier.height(4.dp))
                 }
                 // 可实时编辑的动态筛选标准栏（测速完成后随时可改）
-                var customMinMbps by remember(minSpeedMbps) { mutableStateOf(if (minSpeedMbps > 0.0) minSpeedMbps.toString() else "") }
+                val defaultUnitMin = if (useMBps) (minSpeedMbps / 8.0) else minSpeedMbps
+                var customMinSpeed by remember(minSpeedMbps, useMBps) {
+                    mutableStateOf(if (defaultUnitMin > 0.0) String.format("%.2f", defaultUnitMin).trimEnd('0').trimEnd('.') else "")
+                }
                 var customMaxLat by remember { mutableStateOf("") }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -642,9 +677,9 @@ fun ColumnScope.ResultsWorkspace(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
-                        value = customMinMbps,
-                        onValueChange = { customMinMbps = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                        label = { Text("最低Mbps", fontSize = 10.sp) },
+                        value = customMinSpeed,
+                        onValueChange = { customMinSpeed = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                        label = { Text(if (useMBps) "最低MB/s" else "最低Mbps", fontSize = 10.sp) },
                         placeholder = { Text("0", fontSize = 11.sp) },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -663,7 +698,7 @@ fun ColumnScope.ResultsWorkspace(
                     )
                     FilledTonalButton(
                         onClick = {
-                            onSelectByCriteria(customMinMbps.toDoubleOrNull(), customMaxLat.toDoubleOrNull())
+                            onSelectByCriteria(customMinSpeed.toDoubleOrNull(), customMaxLat.toDoubleOrNull())
                         },
                         enabled = !isTesting,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -713,12 +748,16 @@ fun ColumnScope.ResultsWorkspace(
                     items(results) { result ->
                         ResultItem(
                             result = result,
+                            useMBps = useMBps,
                             isSelected = result.ipAddress in selectedIps,
                             onToggleSelect = { onToggleSelect(result.ipAddress) },
                             onCopyClick = { onCopyClick(result.ipAddress) }
                         )
                     }
                 }
+            }
+            if (showSpeedGuide) {
+                SpeedGuideDialog(onDismiss = { showSpeedGuide = false })
             }
         }
     }
@@ -741,6 +780,7 @@ private fun BatchActionChip(label: String, enabled: Boolean, onClick: () -> Unit
 @Composable
 fun ResultItem(
     result: SpeedTestResult,
+    useMBps: Boolean,
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
     onCopyClick: () -> Unit
@@ -795,14 +835,38 @@ fun ResultItem(
                         }
                     }
                 }
-                Text(
-                    text = "${result.packetLoss}% 丢包",
-                    fontSize = 12.sp,
-                    color = if (result.packetLoss == 0.0) Color(0xFF4CAF50) else Color(0xFFFF9800)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "${result.packetLoss}% 丢包",
+                        fontSize = 12.sp,
+                        color = if (result.packetLoss == 0.0) Color(0xFF4CAF50) else Color(0xFFFF9800)
+                    )
+                    val mbps = result.speedMbps
+                    if (mbps > 0.0) {
+                        val (feelText, feelColor) = when {
+                            mbps >= 20.0 -> "4K极佳" to Color(0xFF2E7D32)
+                            mbps >= 5.0 -> "1080P流畅" to Color(0xFF1565C0)
+                            mbps >= 1.5 -> "网页可用" to Color(0xFFEF6C00)
+                            else -> "偏慢" to Color.Gray
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = feelColor.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = feelText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = feelColor,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
 
-            // 延迟
+            // 延迟与速率
             Column(horizontalAlignment = Alignment.End) {
                 Text(
                     text = "${String.format("%.2f", result.avgLatency)} ms",
@@ -813,10 +877,12 @@ fun ResultItem(
                         else -> Color(0xFFF44336)
                     }
                 )
+                val displaySpd = if (useMBps) result.downloadSpeed else result.speedMbps
+                val unitStr = if (useMBps) "MB/s" else "Mbps"
                 Text(
-                    text = "${String.format("%.2f", result.speedMbps)} Mbps",
+                    text = "${String.format("%.2f", displaySpd)} $unitStr",
                     fontSize = 12.sp,
-                    color = if (result.speedMbps > 0) Color(0xFF1976D2) else Color.Gray
+                    color = if (displaySpd > 0) Color(0xFF1976D2) else Color.Gray
                 )
             }
         }
@@ -1968,10 +2034,16 @@ fun HelpGuideDialog(onDismiss: () -> Unit) {
                 Text("• 融合云端池巡检、坟场复活、公开优选与新段抽样，自动探测公网 IPv6 双栈同测。", fontSize = 12.sp)
                 Text("• 「日常快速」适合平时补池；「Wi-Fi 深度挖矿」会抽样 260+ 候选并触发活矿脉 /24 追矿。", fontSize = 12.sp)
 
-                Text("2. 地区筛选 & 可控上报", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
-                Text("• 可按 Colo 地区过滤或点「一键勾选达标」，确认微调后点「上传(N)」执行双端口核验并同步云端。", fontSize = 12.sp)
+                Text("2. 地区筛选 & 自定义标准", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
+                Text("• 可按 Colo 地区过滤，点「Mbps ⇄」切换速率单位，或直接修改「最低速率 / 最大延迟」后点「按标准选」，确认微调后点「上传(N)」执行双端口核验并同步云端。", fontSize = 12.sp)
 
-                Text("3. FlClash 物理隔离防呆", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
+                Text("3. 网速 ↔ 真实体感参考 (1 MB/s = 8 Mbps)", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
+                Text("• ≥ 20 Mbps (≥ 2.5 MB/s)：4K 视频秒开 / AI 与大文件极佳", fontSize = 12.sp)
+                Text("• 5–20 Mbps (0.6–2.5 MB/s)：1080P 流畅 / 网页与 AI 秒开", fontSize = 12.sp)
+                Text("• 1.5–5 Mbps (0.2–0.6 MB/s)：网页图文与聊天正常，高清偶有缓冲", fontSize = 12.sp)
+                Text("• < 1.5 Mbps (< 0.2 MB/s)：偏慢，仅应急或建议换段", fontSize = 12.sp)
+
+                Text("4. FlClash 物理隔离防呆", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1976D2))
                 Text("• 在 FlClash「绕过应用列表」勾选本应用后，可在调音设置打开「已配置 FlClash 绕过应用」，无需关代理即可安全直连洗池（开测前 1s 会自动校验真实出口）。", fontSize = 12.sp)
             }
         },
@@ -1979,4 +2051,42 @@ fun HelpGuideDialog(onDismiss: () -> Unit) {
             TextButton(onClick = onDismiss) { Text("知道了") }
         }
     )
+}
+
+@Composable
+fun SpeedGuideDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("网速与真实体感对应标准", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("换算关系：1 MB/s = 8 Mbps（宽带常用 Mbps，下载器常用 MB/s）", fontSize = 11.sp, color = Color.Gray)
+                Divider()
+                SpeedTierRow("≥ 20 Mbps", "≥ 2.50 MB/s", "4K极佳：4K 流媒体秒开 / AI 对话与大文件极速", Color(0xFF2E7D32))
+                SpeedTierRow("5 – 20 Mbps", "0.63 – 2.50 MB/s", "1080P流畅：日常刷视频、AI 与网页秒开", Color(0xFF1565C0))
+                SpeedTierRow("1.5 – 5 Mbps", "0.19 – 0.63 MB/s", "网页可用：图文/聊天顺畅，高清视频需缓冲", Color(0xFFEF6C00))
+                SpeedTierRow("< 1.5 Mbps", "< 0.19 MB/s", "偏慢：建议换段或留作兜底节点", Color.Gray)
+                Divider()
+                Text(
+                    text = "注：此处测速反映「手机 → CF 边缘节点」第 1 段质量；实际经代理回源与 WARP 的最终端到端体验，请用「代理体验诊断」App 一键实测。",
+                    fontSize = 11.sp,
+                    color = Color(0xFF546E7A)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("明白了") }
+        }
+    )
+}
+
+@Composable
+private fun SpeedTierRow(mbps: String, mBps: String, desc: String, color: Color) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(mbps, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = color)
+            Text("($mBps)", fontSize = 11.sp, color = Color.Gray)
+        }
+        Text(desc, fontSize = 12.sp, color = Color(0xFF37474F))
+    }
 }
