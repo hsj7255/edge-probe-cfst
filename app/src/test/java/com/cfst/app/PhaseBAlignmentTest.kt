@@ -274,6 +274,9 @@ class PhaseBAlignmentTest {
         val manyResults = (1..25).map { idx ->
             SpeedTestResult(
                 ipAddress = "104.22.$idx.10",
+                packetsSent = 3,
+                packetsReceived = 3,
+                packetLoss = 0.0,
                 avgLatency = 180.0 + idx,
                 downloadSpeed = 1.2, // 9.6 Mbps
                 regionCode = if (idx % 2 == 0) "FRA" else "LAX",
