@@ -51,7 +51,8 @@ class SpeedTestEngine {
         val wsPath: String = "/ws",
         val xhPath: String = "/xhttp",
         val winnerSlash24Seeds: List<String> = emptyList(),
-        val coldExcludedSlash24: Set<String> = emptySet()
+        val coldExcludedSlash24: Set<String> = emptySet(),
+        val ipv6FocusMode: Boolean = false
     )
 
     private val isRunning = AtomicBoolean(false)
@@ -136,7 +137,7 @@ class SpeedTestEngine {
                     addAll(IpRangeParser.normalizeBlockedSlash24(config.coldExcludedSlash24))
                 }
 
-                val remainV4 = (config.targetCount - candidateIps.count { !it.contains(":") }).coerceAtLeast(0)
+                val remainV4 = if (config.ipv6FocusMode) 0 else (config.targetCount - candidateIps.count { !it.contains(":") }).coerceAtLeast(0)
                 val coldV4Ips = if (remainV4 > 0 && v4Ranges.isNotEmpty()) {
                     IpRangeParser.sampleStratifiedSlash20(
                         ranges = v4Ranges,
@@ -147,7 +148,11 @@ class SpeedTestEngine {
                     )
                 } else emptyList()
 
-                val coldV6Target = if (v6Ranges.isNotEmpty()) (config.targetCount / 8).coerceIn(6, 16) else 0
+                val coldV6Target = when {
+                    v6Ranges.isEmpty() -> 0
+                    config.ipv6FocusMode -> maxOf(140, config.targetCount)
+                    else -> (config.targetCount / 8).coerceIn(6, 16)
+                }
                 val coldV6Ips = if (coldV6Target > 0) {
                     sampleV6Ranges(v6Ranges, random, testedIps, coldV6Target)
                 } else emptyList()
@@ -218,7 +223,11 @@ class SpeedTestEngine {
 
                 // Stage 2: Colo 分桶配额（抑制 SIN、保障 DE/US）+ IPv6 独立通道
                 val rawV4Alive = aliveItems.filter { !it.ip.contains(":") }
-                val v6Alive = aliveItems.filter { it.ip.contains(":") }.take(6).toMutableList()
+                val v6Cap = if (config.ipv6FocusMode) 24 else 6
+                val v6Alive = aliveItems.filter { it.ip.contains(":") }
+                    .sortedWith(compareBy<FunnelItem>({ if (it.regionCode.equals("SIN", ignoreCase = true)) 1 else 0 }, { it.avgLatency }))
+                    .take(v6Cap)
+                    .toMutableList()
                 val v4Lookup = rawV4Alive.associateBy { it.ip }
                 val bucketedV4 = EdgeNodeReporter.selectColoBucketedCandidates(
                     items = rawV4Alive.map {
@@ -418,7 +427,7 @@ class SpeedTestEngine {
                         .thenByDescending { it.speedMbps }
                         .thenBy { it.avgLatency }
                 )
-                val steadyV6 = v6Sorted.take(4)
+                val steadyV6 = v6Sorted.take(if (config.ipv6FocusMode) 20 else 4)
                 val steadyTargets = steadyV4 + steadyV6
                 val steadyLabel = if (config.steadyBytes >= 2_000_000) "2MB" else "1MB"
 

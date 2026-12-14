@@ -17,7 +17,10 @@ data class SpeedTestResult(
     val dualPortVerified: Boolean = false,           // 是否通过 443 WS + 8443 XHTTP 双端口校验
     val rtt443: Double = 0.0,                        // 443 WS 握手往返延迟 (ms)
     val rtt8443: Double = 0.0,                       // 8443 XHTTP 握手往返延迟 (ms)
-    val sourceTag: String = ""                       // 候选来源标记（冷门/云端/追矿/复活/兜底）
+    val sourceTag: String = "",                      // 候选来源标记（冷门/云端/追矿/复活/兜底）
+    val e2eVerified: Boolean = false,                // 是否已在本地 libxray.so 通过端到端代理验证
+    val e2eMbps: Double = 0.0,                       // 本地 E2E 真代理下载速率 (Mbps)
+    val e2eTtfbMs: Double = 0.0                      // 本地 E2E 真代理首包 TTFB (ms)
 ) : Comparable<SpeedTestResult> {
 
     val speedMbps: Double

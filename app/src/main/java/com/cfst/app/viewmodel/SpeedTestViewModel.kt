@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cfst.app.edgenode.AppUpdater
 import com.cfst.app.edgenode.EdgeNodeReporter
+import com.cfst.app.edgenode.XrayE2eVerifier
 import com.cfst.app.model.SpeedTestResult
 import com.cfst.app.speedtest.SpeedTestEngine
 import com.cfst.app.utils.IpRangeParser
@@ -22,6 +23,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.round
 
 /**
  * 测速与筛选协调 ViewModel（对齐 PC 控制台与四段式挖掘）
@@ -153,7 +156,9 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
 2a06:98c1:54::/48
 2a06:98c1:58::/48""".trimIndent()
 
-    enum class ProbePreset { FAST, DEEP_WIFI }
+    enum class ProbePreset { FAST, DEEP_WIFI, IPV6_SPECIAL }
+
+    private val e2eStopFlag = AtomicBoolean(false)
 
     private val _isTesting = MutableStateFlow(false)
     val isTesting: StateFlow<Boolean> = _isTesting.asStateFlow()
@@ -571,6 +576,95 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         }
     }
 
+    fun verifySelectedE2e() {
+        if (_isTesting.value) return
+        val selected = _results.value.filter { it.ipAddress in _selectedIps.value }.take(20)
+        if (selected.isEmpty()) {
+            _statusMessage.value = "请先勾选要跑本地 E2E 的 IP"
+            return
+        }
+        viewModelScope.launch {
+            _isTesting.value = true
+            e2eStopFlag.set(false)
+            try {
+                _statusMessage.value = "正在检查直连环境与 E2E 内核..."
+                val check = withContext(Dispatchers.IO) {
+                    EdgeNodeReporter.verifyDirectConnection(application, _edgeConfig.value)
+                }
+                if (!check.ok) {
+                    _statusMessage.value = check.errorMessage
+                    return@launch
+                }
+
+                var cfg = EdgeNodeReporter.loadConfig(application)
+                var wsPath = cfg.wsPath
+                if (cfg.proxyUuid.isBlank()) {
+                    _statusMessage.value = "正在同步鉴权 proxy_uuid 与参数..."
+                    val snap = EdgeNodeReporter.fetchCloudPoolSnapshot(application)
+                    cfg = EdgeNodeReporter.loadConfig(application)
+                    if (snap.wsPath.isNotBlank()) wsPath = snap.wsPath
+                }
+
+                if (cfg.proxyUuid.isBlank()) {
+                    _statusMessage.value = "未获取到 proxy_uuid，请确认 EdgeNode 端点与密钥后刷新"
+                    return@launch
+                }
+                if (XrayE2eVerifier.resolveXrayBinary(application) == null) {
+                    _statusMessage.value = "当前设备架构未打包 libxray.so，已保持 edge_only 模式"
+                    return@launch
+                }
+
+                val verifier = XrayE2eVerifier(
+                    context = application,
+                    proxyUuid = cfg.proxyUuid,
+                    deDomain = cfg.deDomain,
+                    usDomain = cfg.usDomain,
+                    wsPath = wsPath
+                )
+
+                var passCount = 0
+                val total = selected.size
+                for ((idx, item) in selected.withIndex()) {
+                    if (e2eStopFlag.get()) break
+                    _progress.value = SpeedTestEngine.TestProgress(idx + 1, total, item.ipAddress, "本地 E2E 验真 (${idx + 1}/$total)...")
+                    _statusMessage.value = "🔬 libxray 隔离 E2E 测速 (${idx + 1}/$total): ${item.ipAddress}..."
+
+                    val region = EdgeNodeReporter.resolveRegionForColo(item.regionCode)
+                    val res = verifier.verifyViaLocalProxy(item.ipAddress, region, timeoutMs = 5500)
+                    if (res.verified && res.e2eMbps > 0.0) {
+                        passCount++
+                        val updatedItem = item.copy(
+                            downloadSpeed = round((res.e2eMbps / 8.0) * 100.0) / 100.0,
+                            e2eVerified = true,
+                            e2eMbps = res.e2eMbps,
+                            e2eTtfbMs = res.e2eTtfbMs
+                        )
+                        _results.value = sortResultList(
+                            _results.value.map { if (it.ipAddress == item.ipAddress) updatedItem else it },
+                            _sortByLatency.value
+                        )
+                    } else {
+                        val failedItem = item.copy(
+                            e2eVerified = false,
+                            e2eMbps = 0.0,
+                            e2eTtfbMs = res.e2eTtfbMs
+                        )
+                        _results.value = _results.value.map { if (it.ipAddress == item.ipAddress) failedItem else it }
+                    }
+                }
+                _statusMessage.value = if (e2eStopFlag.get()) {
+                    "已中止本地 E2E（已通过 $passCount 个）"
+                } else {
+                    "本地 E2E 验真完成：$passCount/$total 通过（可直接点「上传」转正入库）"
+                }
+            } catch (e: Exception) {
+                _statusMessage.value = "本地 E2E 异常：${e.message}"
+            } finally {
+                _isTesting.value = false
+            }
+        }
+    }
+
     fun testSelectedBandwidth() {
         val selected = _results.value.filter { it.ipAddress in _selectedIps.value }
         if (selected.isEmpty()) {
@@ -877,24 +971,41 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
 
                 val hasV6 = !cfg.ipv4OnlySaveData && EdgeNodeReporter.hasPublicIpv6()
                 val isDeep = _probePreset.value == ProbePreset.DEEP_WIFI
+                val isV6Special = _probePreset.value == ProbePreset.IPV6_SPECIAL
+                if (isV6Special && !hasV6) {
+                    _statusMessage.value = "当前网络无公网 IPv6（或开启了省流仅 IPv4），请切换至 5G/支持 IPv6 的网络"
+                    _isTesting.value = false
+                    return@launch
+                }
 
-                _statusMessage.value = "拉取云端赢家池 & 公共热点 /24 硬排除补集 (${check.isp})..."
+                _statusMessage.value = if (isV6Special) {
+                    "拉取云端 IPv6 池，准备 160 颗冷门 /48 专题挖矿 (${check.isp})..."
+                } else {
+                    "拉取云端赢家池 & 公共热点 /24 硬排除补集 (${check.isp})..."
+                }
                 val cloudSnap = EdgeNodeReporter.fetchCloudPoolSnapshot(application)
                 if (cloudSnap.libraryCount > 0) _cloudLibCount.value = cloudSnap.libraryCount
-                val pubExcl = EdgeNodeReporter.fetchPublicHotSlash24Exclusions()
-                val coldExcludedPrefixes = EdgeNodeReporter.getColdExcludedSlash24Prefixes()
+                val pubExcl = if (isV6Special) EdgeNodeReporter.PublicExclusionSnapshot() else EdgeNodeReporter.fetchPublicHotSlash24Exclusions()
+                val coldExcludedPrefixes = if (isV6Special) emptySet() else EdgeNodeReporter.getColdExcludedSlash24Prefixes()
 
                 val seedList = LinkedHashSet<String>()
-                seedList.addAll(cloudSnap.e2eWinners)
-                seedList.addAll(cloudSnap.ipv4)
+                if (!isV6Special) {
+                    seedList.addAll(cloudSnap.e2eWinners)
+                    seedList.addAll(cloudSnap.ipv4)
+                }
                 if (hasV6) seedList.addAll(cloudSnap.ipv6)
 
                 // 坟场净化：跳过公共热点 /24 补集并限制单轮复活数量 <= 6 个
                 val gyRetry = cloudSnap.graveyardRetry
-                    .filter { (hasV6 || !it.contains(":")) && !EdgeNodeReporter.isPublicHotSlash24(it) }
+                    .filter { (!isV6Special || it.contains(":")) && (hasV6 || !it.contains(":")) && !EdgeNodeReporter.isPublicHotSlash24(it) }
                     .take(6)
 
-                val activeIpRanges = if (_useSpecifiedIpSegments.value) {
+                val v6Text = application.getSharedPreferences("ip_cache", Context.MODE_PRIVATE)
+                    .getString(IPV6_FILE_KEY, builtInIpv6Ranges) ?: builtInIpv6Ranges
+
+                val activeIpRanges = if (isV6Special) {
+                    IpRangeParser.parseIpFile(v6Text)
+                } else if (_useSpecifiedIpSegments.value) {
                     val selectedSegments = _availableIpSegments.value.filter { it in _selectedSpecifiedIpSegments.value }
                     if (selectedSegments.isEmpty()) {
                         _statusMessage.value = "请先选择至少一个指定 IP 段"
@@ -903,8 +1014,6 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                     }
                     IpRangeParser.parseIpFile(selectedSegments.joinToString("\n"))
                 } else if (hasV6) {
-                    val v6Text = application.getSharedPreferences("ip_cache", Context.MODE_PRIVATE)
-                        .getString(IPV6_FILE_KEY, builtInIpv6Ranges) ?: builtInIpv6Ranges
                     ipRanges + IpRangeParser.parseIpFile(v6Text)
                 } else {
                     ipRanges
@@ -915,8 +1024,12 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                     seedList.addAll(pubExcl.fallbackIps)
                 }
 
-                val targetTotal = if (isDeep) 260 else maxOf(100, _testCount.value)
-                val winnerSeeds = (cloudSnap.e2eWinners + cloudSnap.ipv4.filter { !EdgeNodeReporter.isPublicHotSlash24(it) }.take(4)).distinct()
+                val targetTotal = when {
+                    isV6Special -> 160
+                    isDeep -> 260
+                    else -> maxOf(100, _testCount.value)
+                }
+                val winnerSeeds = if (isV6Special) emptyList() else (cloudSnap.e2eWinners + cloudSnap.ipv4.filter { !EdgeNodeReporter.isPublicHotSlash24(it) }.take(4)).distinct()
                 val funnelConfig = SpeedTestEngine.FunnelConfig(
                     targetCount = targetTotal,
                     pingCount = _pingCount.value.coerceIn(1, 3),
@@ -924,7 +1037,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                     maxConcurrentPings = _maxConcurrentPings.value.coerceIn(8, 36),
                     maxConcurrentDownloads = 6,
                     minSpeedMbps = cfg.minSpeedMbps,
-                    enableHotChase = true,
+                    enableHotChase = !isV6Special,
                     steadyBytes = if (_steadySizeMb.value >= 2) 2_000_000 else 1_000_000,
                     steadyTopN = if (isDeep) 18 else 14,
                     stage1Only = _stage1Only.value,
@@ -936,10 +1049,11 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                     wsPath = cloudSnap.wsPath,
                     xhPath = cloudSnap.xhPath,
                     winnerSlash24Seeds = winnerSeeds,
-                    coldExcludedSlash24 = coldExcludedPrefixes
+                    coldExcludedSlash24 = coldExcludedPrefixes,
+                    ipv6FocusMode = isV6Special
                 )
 
-                val dualLabel = if (hasV6) "双栈 V4+V6" else if (cfg.ipv4OnlySaveData) "仅 IPv4(省流)" else "仅 IPv4(无公网V6)"
+                val dualLabel = if (isV6Special) "IPv6专题" else if (hasV6) "双栈 V4+V6" else if (cfg.ipv4OnlySaveData) "仅 IPv4(省流)" else "仅 IPv4(无公网V6)"
                 _statusMessage.value = "冷门漏斗启动 [$dualLabel · 屏蔽 ${pubExcl.excludedPrefixes.size} 公共/24] 抽样 $targetTotal..."
 
                 engine.startFunnelTest(
@@ -1008,6 +1122,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
     }
 
     fun stopTest() {
+        e2eStopFlag.set(true)
         engine.stopTest()
         _statusMessage.value = "正在停止测速..."
     }

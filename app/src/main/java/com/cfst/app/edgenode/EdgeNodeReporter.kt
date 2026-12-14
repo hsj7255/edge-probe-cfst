@@ -63,6 +63,7 @@ object EdgeNodeReporter {
     private const val KEY_US_DOMAIN = "us_domain"
     private const val KEY_WS_PATH = "ws_path"
     private const val KEY_XH_PATH = "xh_path"
+    private const val KEY_PROXY_UUID = "proxy_uuid"
     private const val DEFAULT_WS = "/ws"
     private const val DEFAULT_XH = "/xhttp"
 
@@ -173,6 +174,7 @@ object EdgeNodeReporter {
         val usDomain: String = "",
         val wsPath: String = DEFAULT_WS,
         val xhPath: String = DEFAULT_XH,
+        val proxyUuid: String = "",
         val device: String = "mobile",
         val autoUpload: Boolean = false,
         val maxUploadV4: Int = 20,
@@ -200,6 +202,7 @@ object EdgeNodeReporter {
         val graveyardRetry: List<String> = emptyList(),
         val wsPath: String = DEFAULT_WS,
         val xhPath: String = DEFAULT_XH,
+        val proxyUuid: String = "",
         val libraryCount: Int = 0
     )
 
@@ -235,7 +238,10 @@ object EdgeNodeReporter {
         val region: String = "DE",
         val colo: String = "",
         val reason: String = "ok",
-        var speedMbps: Double = 0.0
+        var speedMbps: Double = 0.0,
+        var e2eVerified: Boolean = false,
+        var e2eMbps: Double = 0.0,
+        var e2eTtfbMs: Double = 0.0
     ) {
         val avgRtt: Double get() = if (rtt443 > 0 && rtt8443 > 0) (rtt443 + rtt8443) / 2.0 else 99999.0
     }
@@ -249,6 +255,7 @@ object EdgeNodeReporter {
             usDomain = prefs.getString(KEY_US_DOMAIN, "")?.trim().orEmpty(),
             wsPath = prefs.getString(KEY_WS_PATH, DEFAULT_WS)?.trim()?.ifEmpty { DEFAULT_WS } ?: DEFAULT_WS,
             xhPath = prefs.getString(KEY_XH_PATH, DEFAULT_XH)?.trim()?.ifEmpty { DEFAULT_XH } ?: DEFAULT_XH,
+            proxyUuid = prefs.getString(KEY_PROXY_UUID, "")?.trim().orEmpty(),
             device = prefs.getString(KEY_DEVICE, "mobile")?.let { if (it == "tablet") "tablet" else "mobile" } ?: "mobile",
             autoUpload = prefs.getBoolean(KEY_AUTO_UPLOAD, false),
             maxUploadV4 = prefs.getInt(KEY_MAX_UPLOAD_V4, 20).coerceIn(1, 60),
@@ -271,6 +278,7 @@ object EdgeNodeReporter {
             .putString(KEY_US_DOMAIN, cfg.usDomain.trim())
             .putString(KEY_WS_PATH, cfg.wsPath.trim().ifEmpty { DEFAULT_WS })
             .putString(KEY_XH_PATH, cfg.xhPath.trim().ifEmpty { DEFAULT_XH })
+            .putString(KEY_PROXY_UUID, cfg.proxyUuid.trim())
             .putString(KEY_DEVICE, if (cfg.device == "tablet") "tablet" else "mobile")
             .putBoolean(KEY_AUTO_UPLOAD, cfg.autoUpload)
             .putInt(KEY_MAX_UPLOAD_V4, cfg.maxUploadV4.coerceIn(1, 60))
@@ -293,6 +301,7 @@ object EdgeNodeReporter {
             put("us_domain", cfg.usDomain.trim())
             put("ws_path", cfg.wsPath.trim().ifEmpty { DEFAULT_WS })
             put("xhttp_path", cfg.xhPath.trim().ifEmpty { DEFAULT_XH })
+            if (cfg.proxyUuid.isNotBlank()) put("proxy_uuid", cfg.proxyUuid.trim())
             put("device", if (cfg.device == "tablet") "tablet" else "mobile")
             put("auto_upload", cfg.autoUpload)
             put("max_upload_v4", cfg.maxUploadV4.coerceIn(1, 60))
@@ -315,6 +324,7 @@ object EdgeNodeReporter {
             usDomain = if (obj.has("us_domain")) obj.optString("us_domain").trim() else cur.usDomain,
             wsPath = if (obj.has("ws_path")) obj.optString("ws_path").trim().ifEmpty { cur.wsPath } else cur.wsPath,
             xhPath = if (obj.has("xhttp_path")) obj.optString("xhttp_path").trim().ifEmpty { cur.xhPath } else cur.xhPath,
+            proxyUuid = if (obj.has("proxy_uuid")) obj.optString("proxy_uuid").trim() else cur.proxyUuid,
             device = if (obj.has("device")) (if (obj.optString("device") == "tablet") "tablet" else "mobile") else cur.device,
             autoUpload = if (obj.has("auto_upload")) obj.optBoolean("auto_upload", cur.autoUpload) else cur.autoUpload,
             maxUploadV4 = if (obj.has("max_upload_v4")) obj.optInt("max_upload_v4", cur.maxUploadV4).coerceIn(1, 60) else cur.maxUploadV4,
@@ -567,6 +577,8 @@ object EdgeNodeReporter {
         return if (c in DE_COLOS) "DE" else "US"
     }
 
+    fun resolveRegionForColo(colo: String?): String = coloToRegion(colo)
+
     private fun createTrustAllSslFactory(): SSLSocketFactory {
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -740,6 +752,10 @@ object EdgeNodeReporter {
 
             val wsPath = json.optString("ws_path", cfg.wsPath).ifBlank { cfg.wsPath }
             val xhPath = json.optString("xhttp_path", cfg.xhPath).ifBlank { cfg.xhPath }
+            val proxyUuid = json.optString("proxy_uuid", cfg.proxyUuid).trim()
+            if (proxyUuid.isNotBlank() && proxyUuid != cfg.proxyUuid) {
+                saveConfig(context, cfg.copy(proxyUuid = proxyUuid, wsPath = wsPath, xhPath = xhPath))
+            }
 
             val blocked1034List = mutableListOf<String>()
             json.optJSONArray("blocked_1034")?.let { arr -> for (i in 0 until arr.length()) blocked1034List.add(arr.getString(i)) }
@@ -782,6 +798,7 @@ object EdgeNodeReporter {
                 graveyardRetry = gy.distinct(),
                 wsPath = wsPath,
                 xhPath = xhPath,
+                proxyUuid = proxyUuid,
                 libraryCount = v4.size + v6.size
             )
         } catch (_: Exception) {
@@ -1096,6 +1113,11 @@ object EdgeNodeReporter {
                 put("region", r.region)
                 put("colo", r.colo.ifEmpty { r.region })
                 put("speed_mbps", round(r.speedMbps * 100.0) / 100.0)
+                if (r.e2eVerified && r.e2eMbps > 0.0) {
+                    put("e2e_verified", true)
+                    put("e2e_mbps", round(r.e2eMbps * 100.0) / 100.0)
+                    if (r.e2eTtfbMs > 0.0) put("e2e_ttfb", round(r.e2eTtfbMs * 10.0) / 10.0)
+                }
             })
         }
 
@@ -1108,6 +1130,11 @@ object EdgeNodeReporter {
                 put("region", r.region)
                 put("colo", r.colo.ifEmpty { r.region })
                 put("speed_mbps", round(r.speedMbps * 100.0) / 100.0)
+                if (r.e2eVerified && r.e2eMbps > 0.0) {
+                    put("e2e_verified", true)
+                    put("e2e_mbps", round(r.e2eMbps * 100.0) / 100.0)
+                    if (r.e2eTtfbMs > 0.0) put("e2e_ttfb", round(r.e2eTtfbMs * 10.0) / 10.0)
+                }
             })
         }
 
@@ -1274,7 +1301,10 @@ object EdgeNodeReporter {
                     region = region,
                     colo = colo.ifEmpty { region },
                     reason = "ok",
-                    speedMbps = item.speedMbps
+                    speedMbps = if (item.e2eVerified && item.e2eMbps > 0.0) item.e2eMbps else item.speedMbps,
+                    e2eVerified = item.e2eVerified,
+                    e2eMbps = item.e2eMbps,
+                    e2eTtfbMs = item.e2eTtfbMs
                 )
             )
         }

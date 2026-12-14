@@ -229,6 +229,7 @@ fun SpeedTestApp(application: android.app.Application) {
                     viewModel.applySmartFilter(minSpd, maxLat, maxPer24, exclSin)
                 },
                 onTestSelectedBandwidth = { viewModel.testSelectedBandwidth() },
+                onVerifySelectedE2e = { viewModel.verifySelectedE2e() },
                 onTestSingleIp = { ip -> viewModel.testSingleIpBandwidth(ip) },
                 onUploadSelected = { showUploadConfirm = true },
                 onToggleSort = { viewModel.updateSortByLatency(!sortByLatency) },
@@ -316,8 +317,14 @@ fun SpeedTestApp(application: android.app.Application) {
                             fontWeight = FontWeight.Medium
                         )
                     } else {
+                        val allE2eVerified = selectedList.all { it.e2eVerified && it.e2eMbps > 0.0 }
+                        val e2eCnt = selectedList.count { it.e2eVerified && it.e2eMbps > 0.0 }
                         Text(
-                            "全部所选节点均达标，将维持 edge_only 边缘测速身份入库，并保留原生 IPv6 豁免通道。",
+                            text = when {
+                                allE2eVerified -> "全部所选均已通过本地 E2E 真代理验真，上传将直接转正入库。"
+                                e2eCnt > 0 -> "其中 $e2eCnt 个已通过本地 E2E 将直接转正，其余 IPv4 保持 edge_only，IPv6 享独立豁免。"
+                                else -> "全部所选节点均达标，将维持 edge_only 边缘测速身份入库，并保留原生 IPv6 豁免通道。"
+                            },
                             fontSize = 12.sp,
                             color = Color(0xFF2E7D32)
                         )
@@ -477,7 +484,13 @@ fun PresetBar(
             selected = preset == SpeedTestViewModel.ProbePreset.DEEP_WIFI,
             onClick = { onSelectPreset(SpeedTestViewModel.ProbePreset.DEEP_WIFI) },
             enabled = !isTesting,
-            label = { Text("⛏ Wi-Fi深度追矿 (260)", fontSize = 11.sp, maxLines = 1) }
+            label = { Text("⛏ Wi-Fi深度 (260)", fontSize = 11.sp, maxLines = 1) }
+        )
+        FilterChip(
+            selected = preset == SpeedTestViewModel.ProbePreset.IPV6_SPECIAL,
+            onClick = { onSelectPreset(SpeedTestViewModel.ProbePreset.IPV6_SPECIAL) },
+            enabled = !isTesting,
+            label = { Text("🌐 IPv6专题 (160)", fontSize = 11.sp, maxLines = 1) }
         )
         FilterChip(
             selected = stage1Only,
@@ -511,6 +524,7 @@ fun ColumnScope.ResultsWorkspace(
     onSelectTop10: () -> Unit,
     onApplySmartFilter: (Double, Int, Int, Boolean) -> Unit,
     onTestSelectedBandwidth: () -> Unit,
+    onVerifySelectedE2e: () -> Unit,
     onTestSingleIp: (String) -> Unit,
     onUploadSelected: () -> Unit,
     onToggleSort: () -> Unit,
@@ -780,21 +794,30 @@ fun ColumnScope.ResultsWorkspace(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             OutlinedButton(
                                 onClick = onTestSelectedBandwidth,
                                 enabled = !isTesting,
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                                 modifier = Modifier.height(28.dp)
                             ) {
                                 Text("测带宽", fontSize = 11.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onVerifySelectedE2e,
+                                enabled = !isTesting,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("🔬E2E", fontSize = 11.sp, maxLines = 1)
                             }
                             Button(
                                 onClick = onUploadSelected,
                                 enabled = !isTesting,
                                 colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF2E7D32)),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier.height(28.dp)
                             ) {
                                 Text("上传(${selectedIps.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -920,7 +943,19 @@ fun ResultItem(
                             )
                         }
                     }
-                    if (result.dualPortVerified) {
+                    if (result.e2eVerified) {
+                        Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF1B5E20)) {
+                            val ttfbStr = if (result.e2eTtfbMs > 0.0) " ${String.format("%.1f", result.e2eTtfbMs / 1000.0)}s" else ""
+                            Text(
+                                text = "E2E✓$ttfbStr",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                maxLines = 1
+                            )
+                        }
+                    } else if (result.dualPortVerified) {
                         Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFFE8F5E9)) {
                             Text(
                                 text = "双端口✓",

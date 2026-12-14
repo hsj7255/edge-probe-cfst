@@ -38,6 +38,15 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
           fi
 
+      - name: Fetch Xray-core Android ARM64 Engine (libxray.so)
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-android-arm64-v8a.zip"
+          unzip -o /tmp/xray.zip xray -d /tmp/xray_bin
+          mv /tmp/xray_bin/xray app/src/main/jniLibs/arm64-v8a/libxray.so
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libxray.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libxray.so
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -68,9 +77,9 @@ jobs:
           name: EdgeProbe CFST ${{ steps.meta.outputs.tag }}
           body: |
             EdgeProbe CFST ${{ steps.meta.outputs.tag }}
-            - Phase B 冷门挖掘升级：公共热点 /24 补集硬排除 + CF /20 均匀分层 0% 丢包海选 + Colo 分桶配额 + 云端赢家 /24 单轮追矿
-            - 协议对齐：严守 edge_only 边界，保留原生 IPv6 豁免并按 20 IPv4 / 10 IPv6 自动分批上报
-            - 界面减负：合并冗余弹窗为主屏 1 行状态 + 一键优选 + PC 同款内联自定义筛选条
+            - 内置隔离 Xray-core (`libxray.so`) 端到端真代理 E2E 测速闭环：列表底部支持按需对勾选节点一键「🔬 本地 E2E」实测真实 TTFB 与吞吐量并转正上报
+            - 新增「IPv6专题」挖矿预设：抽样 160 个 `/48` 冷门 IPv6（放开单轮配额至 24 颗），助力扩充云端 25 颗 IPv6 池
+            - 协议对齐：严守 `edge_only` 边界（未做本地 E2E 的 IPv4 永不伪造 `e2e_verified`），鉴权后动态获取代理凭证，开源仓零明文密钥
           files: dist/EdgeProbe-CFST-*.apk
           make_latest: true
           generate_release_notes: false

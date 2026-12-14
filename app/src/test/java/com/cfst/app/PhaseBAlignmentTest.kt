@@ -198,4 +198,68 @@ class PhaseBAlignmentTest {
         assertFalse(ver.verified)
         assertTrue(ver.note.contains("edge_only"))
     }
+
+    @Test
+    fun testXrayConfigAndTrueE2eVsEdgeOnlyBoundary() {
+        val rawCfg = com.cfst.app.edgenode.XrayE2eVerifier.buildXrayClientConfigJson(
+            socksPort = 17921,
+            targetIp = "[2606:4700:3030::1]",
+            sniDomain = "de.example.com",
+            wsPath = "/ws-sample",
+            proxyUuid = "00000000-0000-4000-8000-000000000001"
+        )
+        val obj = org.json.JSONObject(rawCfg)
+        val outbound = obj.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("vless", outbound.getString("protocol"))
+        val vnext = outbound.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
+        assertEquals("2606:4700:3030::1", vnext.getString("address"))
+        assertEquals(443, vnext.getInt("port"))
+        val stream = outbound.getJSONObject("streamSettings")
+        assertEquals("ws", stream.getString("network"))
+        val tls = stream.getJSONObject("tlsSettings")
+        assertEquals("chrome", tls.getString("fingerprint"))
+        assertTrue(tls.getString("echConfigList").contains("cloudflare-ech.com"))
+
+        // True E2E verified item reports e2e_verified=true + e2e_mbps + e2e_ttfb, while unverified stays edge_only
+        val mixedV4 = listOf(
+            EdgeNodeReporter.DualPortOutcome(
+                ip = "104.18.1.50",
+                ok = true,
+                rtt443 = 130.0,
+                rtt8443 = 140.0,
+                region = "DE",
+                colo = "FRA",
+                speedMbps = 6.2,
+                e2eVerified = true,
+                e2eMbps = 6.2,
+                e2eTtfbMs = 1280.0
+            ),
+            EdgeNodeReporter.DualPortOutcome(
+                ip = "104.18.2.50",
+                ok = true,
+                rtt443 = 150.0,
+                rtt8443 = 160.0,
+                region = "US",
+                colo = "LAX",
+                speedMbps = 15.0,
+                e2eVerified = false
+            )
+        )
+        val payload = EdgeNodeReporter.buildReportPayload(
+            cfg = EdgeNodeReporter.Config(device = "mobile"),
+            network = "5g_cellular",
+            isp = "CT",
+            v4Chunk = mixedV4,
+            v6Chunk = emptyList(),
+            failedChunk = emptyList(),
+            totalAttempted = 2,
+            hasPublicV6 = true
+        )
+        val arr = payload.getJSONArray("ipv4")
+        assertEquals(2, arr.length())
+        assertTrue(arr.getJSONObject(0).getBoolean("e2e_verified"))
+        assertEquals(6.2, arr.getJSONObject(0).getDouble("e2e_mbps"), 0.01)
+        assertEquals(1280.0, arr.getJSONObject(0).getDouble("e2e_ttfb"), 0.1)
+        assertFalse("edge_only entry must NOT report e2e_verified", arr.getJSONObject(1).has("e2e_verified"))
+    }
 }
