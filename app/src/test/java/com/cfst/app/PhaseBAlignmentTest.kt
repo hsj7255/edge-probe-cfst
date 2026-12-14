@@ -123,6 +123,10 @@ class PhaseBAlignmentTest {
         assertEquals(1, sel.deCount)
         assertEquals(2, sel.usCount)
         assertEquals(2, sel.subnetCount)
+        assertEquals(1, sel.skippedSin)
+        assertEquals(1, sel.skippedSlash24)
+        assertEquals(1, sel.skippedLatency)
+        assertEquals(1, sel.skippedSpeed)
     }
 
     @Test

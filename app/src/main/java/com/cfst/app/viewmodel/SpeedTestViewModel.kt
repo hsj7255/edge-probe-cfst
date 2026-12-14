@@ -523,9 +523,15 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         val v4Cnt = res.selected.count { !it.ipAddress.contains(":") }
         val v6Cnt = res.selected.size - v4Cnt
         val batchTip = if (v4Cnt > EdgeNodeReporter.WORKER_BATCH_V4 || v6Cnt > EdgeNodeReporter.WORKER_BATCH_V6) {
-            "（上传将自动分批）"
+            " (自动分批)"
         } else ""
-        _statusMessage.value = "按标准选中 ${res.selected.size} 个 (DE:${res.deCount} / US:${res.usCount} / ${res.subnetCount} 个网段)$batchTip"
+        val skipParts = mutableListOf<String>()
+        if (res.skippedSin > 0) skipParts.add("SIN ${res.skippedSin}")
+        if (res.skippedSlash24 > 0) skipParts.add("同/24 ${res.skippedSlash24}")
+        if (res.skippedLatency > 0) skipParts.add("超延迟 ${res.skippedLatency}")
+        if (res.skippedSpeed > 0) skipParts.add("低速 ${res.skippedSpeed}")
+        val skipNote = if (skipParts.isNotEmpty()) " | 跳过: ${skipParts.joinToString(", ")}" else ""
+        _statusMessage.value = "按标准选中 ${res.selected.size} 个 (DE:${res.deCount}/US:${res.usCount}/${res.subnetCount}段)$skipNote$batchTip"
     }
 
     fun uploadSelectedIps(onlyAboveMinSpeed: Boolean = false) {

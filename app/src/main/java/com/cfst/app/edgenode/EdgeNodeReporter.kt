@@ -220,7 +220,11 @@ object EdgeNodeReporter {
         val selected: List<SpeedTestResult>,
         val deCount: Int,
         val usCount: Int,
-        val subnetCount: Int
+        val subnetCount: Int,
+        val skippedSin: Int = 0,
+        val skippedSlash24: Int = 0,
+        val skippedSpeed: Int = 0,
+        val skippedLatency: Int = 0
     )
 
     data class DualPortOutcome(
@@ -1023,15 +1027,31 @@ object EdgeNodeReporter {
         val netCounts = LinkedHashMap<String, Int>()
         var deCount = 0
         var usCount = 0
+        var skippedSin = 0
+        var skippedSlash24 = 0
+        var skippedSpeed = 0
+        var skippedLatency = 0
 
         for (item in ranked) {
-            if (minMbps > 0.0 && item.speedMbps < minMbps) continue
-            if (maxLatencyMs > 0 && item.avgLatency > 0.0 && item.avgLatency > maxLatencyMs) continue
-            if (excludeSin && item.regionCode.equals("SIN", ignoreCase = true)) continue
+            if (minMbps > 0.0 && item.speedMbps < minMbps) {
+                skippedSpeed++
+                continue
+            }
+            if (maxLatencyMs > 0 && item.avgLatency > 0.0 && item.avgLatency > maxLatencyMs) {
+                skippedLatency++
+                continue
+            }
+            if (excludeSin && item.regionCode.equals("SIN", ignoreCase = true)) {
+                skippedSin++
+                continue
+            }
             val isV6 = item.ipAddress.contains(":")
             val net = if (isV6) item.ipAddress else ipToSlash24Prefix(item.ipAddress).ifEmpty { item.ipAddress }
             val curCnt = netCounts[net] ?: 0
-            if (maxPerSlash24 > 0 && !isV6 && curCnt >= maxPerSlash24) continue
+            if (maxPerSlash24 > 0 && !isV6 && curCnt >= maxPerSlash24) {
+                skippedSlash24++
+                continue
+            }
             netCounts[net] = curCnt + 1
             picked.add(item)
             if (item.regionCode.uppercase(Locale.US) in DE_COLOS) deCount++ else usCount++
@@ -1040,7 +1060,11 @@ object EdgeNodeReporter {
             selected = picked,
             deCount = deCount,
             usCount = usCount,
-            subnetCount = netCounts.size
+            subnetCount = netCounts.size,
+            skippedSin = skippedSin,
+            skippedSlash24 = skippedSlash24,
+            skippedSpeed = skippedSpeed,
+            skippedLatency = skippedLatency
         )
     }
 

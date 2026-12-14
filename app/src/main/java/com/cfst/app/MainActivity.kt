@@ -7,6 +7,8 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -15,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -220,7 +223,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 onInvertSelect = { viewModel.invertSelectedIps() },
                 onClearSelect = { viewModel.clearSelectedIps() },
                 onSelectHighSpeed = { viewModel.selectBySpeedThreshold(5.0) },
-                onSelectLowLatency = { viewModel.selectByLatency(250.0) },
+                onSelectLowLatency = { viewModel.selectByLatency(500.0) },
                 onSelectTop10 = { viewModel.selectTopN(10) },
                 onApplySmartFilter = { minSpd, maxLat, maxPer24, exclSin ->
                     viewModel.applySmartFilter(minSpd, maxLat, maxPer24, exclSin)
@@ -637,7 +640,7 @@ fun ColumnScope.ResultsWorkspace(
 
                     BatchActionChip("Top10", enabled = !isTesting, onClick = onSelectTop10)
                     BatchActionChip("≥5M极速", enabled = !isTesting, onClick = onSelectHighSpeed)
-                    BatchActionChip("<250ms", enabled = !isTesting, onClick = onSelectLowLatency)
+                    BatchActionChip("<500ms", enabled = !isTesting, onClick = onSelectLowLatency)
                     BatchActionChip("全选", enabled = !isTesting, onClick = onSelectAll)
                     BatchActionChip("反选", enabled = !isTesting, onClick = onInvertSelect)
                     if (selectedIps.isNotEmpty()) {
@@ -812,17 +815,40 @@ private fun CompactFilterField(
     isDecimal: Boolean,
     modifier: Modifier = Modifier
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = { Text(label, fontSize = 10.sp, maxLines = 1) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(
-            keyboardType = if (isDecimal) KeyboardType.Decimal else KeyboardType.Number
-        ),
-        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
-        modifier = modifier
-    )
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color(0xFF475569),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .background(Color.White, RoundedCornerShape(6.dp))
+                .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(6.dp))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (isDecimal) KeyboardType.Decimal else KeyboardType.Number
+                ),
+                textStyle = LocalTextStyle.current.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFF0F172A)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
 }
 
 @Composable
