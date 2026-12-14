@@ -11,39 +11,20 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.Random
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.round
 
 /**
- * Speed test engine.
+ * 四段式冷门挖掘与双端口测速引擎：
+ * 1. /20 均匀分层抽样 + 公共源 /24 补集硬排除 + 连续 0% 丢包轻握手 & Colo 识别
+ * 2. Colo 分桶配额 (限制 SIN，保障 DE/US) + 443 WS / 8443 XHTTP 双端口校验 + 300KB 摸底
+ * 3. 单轮赢家 /24 追矿 (/candidates.e2e_winners + 本轮非 SIN 优胜) + 1MB/2MB 稳态复测
+ * 4. IPv6 原生双栈独立保护通道
  */
 class SpeedTestEngine {
 
-    /**
-     * Test configuration.
-     */
-    data class TestConfig(
-        val testCount: Int = 100,
-        val pingCount: Int = 4,
-        val pingTimeout: Int = 1000,
-        val downloadTest: Boolean = true,
-        val downloadDuration: Long = 10000,
-        val speedLimit: Double = 0.0,
-        val latencyLimit: Double = 0.0,
-        val port: Int = 443,
-        val pingOnly: Boolean = false,
-        val downloadTestCount: Int = 20,
-        val pingFirst: Boolean = true,
-        val maxConcurrentDownloads: Int = 5,
-        val maxConcurrentPings: Int = 8,
-        val enableTargetProbe: Boolean = false,
-        val targetDomain: String = "",
-        val targetWsPath: String = ""
-    )
-
-    /**
-     * Test progress.
-     */
     data class TestProgress(
         val current: Int,
         val total: Int,
@@ -51,405 +32,30 @@ class SpeedTestEngine {
         val status: String
     )
 
-    private val isRunning = AtomicBoolean(false)
-    private var shouldStop = AtomicBoolean(false)
-
-    suspend fun startTest(
-        ipRanges: List<IpRangeParser.IpRange>,
-        config: TestConfig,
-        onProgress: (TestProgress) -> Unit,
-        onResult: (SpeedTestResult) -> Unit,
-        onComplete: (List<SpeedTestResult>) -> Unit
-    ) {
-        if (isRunning.getAndSet(true)) {
-            return
-        }
-
-        shouldStop.set(false)
-        val results = mutableListOf<SpeedTestResult>()
-        val random = Random()
-        val testedIps = mutableSetOf<String>()
-
-        var consecutiveFailures = 0
-        val maxConsecutiveFailures = 50
-
-        try {
-            withContext(Dispatchers.IO) {
-                if (config.pingFirst) {
-                    val candidateIps = collectCandidateIps(
-                        ipRanges = ipRanges,
-                        random = random,
-                        testedIps = testedIps,
-                        targetCount = config.testCount,
-                        shouldStop = shouldStop
-                    )
-
-                    val pingResults = pingCandidates(
-                        candidateIps = candidateIps,
-                        config = config,
-                        onProgress = onProgress
-                    )
-
-                    consecutiveFailures = if (pingResults.isEmpty()) {
-                        candidateIps.size.coerceAtMost(maxConsecutiveFailures)
-                    } else {
-                        0
-                    }
-
-                    val qualifiedPingResults = if (config.enableTargetProbe && config.targetDomain.isNotBlank()) {
-                        val cleanedDomain = DomainProber.cleanDomain(config.targetDomain)
-                        val totalProbes = pingResults.size
-                        val probeCompleted = AtomicInteger(0)
-                        val isWs = config.targetWsPath.isNotBlank()
-                        val probeLabel = if (isWs) "专属通道穿透校验" else "自定义域名连通性校验"
-
-                        if (pingResults.isNotEmpty()) {
-                            onProgress(
-                                TestProgress(
-                                    current = 0,
-                                    total = totalProbes,
-                                    currentIp = cleanedDomain,
-                                    status = "正在执行 $probeLabel (0/$totalProbes)..."
-                                )
-                            )
-                        }
-                        val probeSemaphore = Semaphore(config.maxConcurrentPings.coerceAtLeast(1))
-                        coroutineScope {
-                            pingResults.map { pair ->
-                                async {
-                                    if (shouldStop.get()) return@async null
-                                    probeSemaphore.withPermit {
-                                        if (shouldStop.get()) return@withPermit null
-                                        val isOk = if (isWs) {
-                                            DomainProber.probeWebSocket(pair.first, cleanedDomain, config.targetWsPath)
-                                        } else {
-                                            DomainProber.probeDomain(pair.first, cleanedDomain)
-                                        }
-                                        val done = probeCompleted.incrementAndGet()
-                                        onProgress(
-                                            TestProgress(
-                                                current = done,
-                                                total = totalProbes,
-                                                currentIp = pair.first,
-                                                status = "正在执行 $probeLabel ($done/$totalProbes)..."
-                                            )
-                                        )
-                                        if (isOk) pair else null
-                                    }
-                                }
-                            }.awaitAll().filterNotNull()
-                        }
-                    } else {
-                        pingResults
-                    }
-
-                    if (config.pingOnly) {
-                        val pingOnlyResults = coroutineScope {
-                            qualifiedPingResults.map { (ip, pingResult) ->
-                                async {
-                                    val regionCode = CloudflareTrace.getRegionCode(ip)
-                                    SpeedTestResult(
-                                        ipAddress = ip,
-                                        packetsSent = pingResult.sent,
-                                        packetsReceived = pingResult.received,
-                                        packetLoss = pingResult.packetLoss,
-                                        avgLatency = pingResult.avgLatency,
-                                        downloadSpeed = 0.0,
-                                        regionCode = regionCode
-                                    )
-                                }
-                            }.awaitAll()
-                        }
-                        pingOnlyResults.forEach { result ->
-                            results.add(result)
-                            onResult(result)
-                        }
-                        return@withContext
-                    }
-
-                    val sortedPingResults = qualifiedPingResults
-                        .sortedBy { it.second.avgLatency }
-                        .take(config.downloadTestCount)
-
-                    val totalDownloads = sortedPingResults.size
-                    val downloadSemaphore = Semaphore(config.maxConcurrentDownloads.coerceAtLeast(1))
-                    val completedDownloads = AtomicInteger(0)
-
-                    if (totalDownloads > 0) {
-                        onProgress(
-                            TestProgress(
-                                current = totalDownloads,
-                                total = totalDownloads,
-                                currentIp = sortedPingResults.first().first,
-                                status = "正在下载测速..."
-                            )
-                        )
-                    }
-
-                    val downloadTasks = sortedPingResults.map { (ip, pingResult) ->
-                        async {
-                            if (shouldStop.get()) return@async null
-
-                            val regionCodeDeferred = async(Dispatchers.IO) {
-                                CloudflareTrace.getRegionCode(ip)
-                            }
-
-                            downloadSemaphore.withPermit {
-                                if (shouldStop.get()) return@withPermit null
-
-                                try {
-                                    val downloadSpeed = if (config.downloadTest) {
-                                        DownloadTest.testDownloadSpeed(
-                                            ip = ip,
-                                            testDurationMs = config.downloadDuration
-                                        )
-                                    } else {
-                                        0.0
-                                    }
-
-                                    if (config.speedLimit > 0 && downloadSpeed < config.speedLimit) {
-                                        return@withPermit null
-                                    }
-
-                                    val regionCode = regionCodeDeferred.await()
-
-                                    SpeedTestResult(
-                                        ipAddress = ip,
-                                        packetsSent = pingResult.sent,
-                                        packetsReceived = pingResult.received,
-                                        packetLoss = pingResult.packetLoss,
-                                        avgLatency = pingResult.avgLatency,
-                                        downloadSpeed = downloadSpeed,
-                                        regionCode = regionCode
-                                    )
-                                } finally {
-                                    val finished = completedDownloads.incrementAndGet()
-                                    val remaining = (totalDownloads - finished).coerceAtLeast(1)
-                                    onProgress(
-                                        TestProgress(
-                                            current = remaining,
-                                            total = totalDownloads,
-                                            currentIp = ip,
-                                            status = "正在下载测速..."
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val downloadResults = downloadTasks.awaitAll()
-                    downloadResults.filterNotNull().forEach { result ->
-                        results.add(result)
-                        onResult(result)
-                    }
-                } else {
-                    for (i in 0 until config.testCount) {
-                        if (shouldStop.get()) break
-                        if (consecutiveFailures >= maxConsecutiveFailures) break
-
-                        var ip: String? = null
-                        var attempts = 0
-                        while (ip == null || testedIps.contains(ip)) {
-                            ip = IpRangeParser.getRandomIpFromRanges(ipRanges, random)
-                            attempts++
-                            if (attempts > 100) break
-                        }
-
-                        if (ip == null || testedIps.contains(ip)) continue
-                        testedIps.add(ip)
-
-                        onProgress(
-                            TestProgress(
-                                current = i + 1,
-                                total = config.testCount,
-                                currentIp = ip,
-                                status = "正在测试..."
-                            )
-                        )
-
-                        val pingResult = TcpPingTest.ping(
-                            ip = ip,
-                            port = config.port,
-                            count = config.pingCount,
-                            timeoutMs = config.pingTimeout
-                        )
-
-                        if (pingResult.received == 0) {
-                            consecutiveFailures++
-                            continue
-                        }
-
-                        consecutiveFailures = 0
-
-                        if (config.latencyLimit > 0 && pingResult.avgLatency > config.latencyLimit) {
-                            continue
-                        }
-
-                        var downloadSpeed = 0.0
-                        if (config.downloadTest && !shouldStop.get()) {
-                            downloadSpeed = DownloadTest.testDownloadSpeed(
-                                ip = ip,
-                                testDurationMs = config.downloadDuration
-                            )
-                        }
-
-                        if (config.speedLimit > 0 && downloadSpeed < config.speedLimit) {
-                            continue
-                        }
-
-                        val regionCode = CloudflareTrace.getRegionCode(ip)
-                        val result = SpeedTestResult(
-                            ipAddress = ip,
-                            packetsSent = pingResult.sent,
-                            packetsReceived = pingResult.received,
-                            packetLoss = pingResult.packetLoss,
-                            avgLatency = pingResult.avgLatency,
-                            downloadSpeed = downloadSpeed,
-                            regionCode = regionCode
-                        )
-
-                        results.add(result)
-                        onResult(result)
-                    }
-                }
-
-                if (consecutiveFailures >= maxConsecutiveFailures) {
-                    throw java.io.IOException(
-                        "网络不可达：连续 $consecutiveFailures 次 Ping 测试失败，可能是 IPv6 网络未启用或不支持"
-                    )
-                }
-            }
-        } finally {
-            isRunning.set(false)
-            val sortedResults = results.sorted()
-            onComplete(sortedResults)
-        }
-    }
-
-    fun stopTest() {
-        shouldStop.set(true)
-    }
-
-    fun isRunning(): Boolean = isRunning.get()
-
-    private fun collectCandidateIps(
-        ipRanges: List<IpRangeParser.IpRange>,
-        random: Random,
-        testedIps: MutableSet<String>,
-        targetCount: Int,
-        shouldStop: AtomicBoolean
-    ): List<String> {
-        val v4Ranges = ipRanges.filter { !it.isIpv6 }
-        val v6Ranges = ipRanges.filter { it.isIpv6 }
-
-        if (v4Ranges.isNotEmpty() && v6Ranges.isNotEmpty()) {
-            val v6Target = (targetCount / 5).coerceIn(4, 20)
-            val v4Target = (targetCount - v6Target).coerceAtLeast(1)
-            val v4List = sampleFromRanges(v4Ranges, random, testedIps, v4Target, shouldStop)
-            val v6List = sampleFromRanges(v6Ranges, random, testedIps, v6Target, shouldStop)
-            return v4List + v6List
-        }
-        return sampleFromRanges(ipRanges, random, testedIps, targetCount, shouldStop)
-    }
-
-    private fun sampleFromRanges(
-        ranges: List<IpRangeParser.IpRange>,
-        random: Random,
-        testedIps: MutableSet<String>,
-        targetCount: Int,
-        shouldStop: AtomicBoolean
-    ): List<String> {
-        val candidateIps = mutableListOf<String>()
-        var duplicateAttempts = 0
-        val maxDuplicateAttempts = (targetCount * 20).coerceAtLeast(100)
-
-        while (
-            candidateIps.size < targetCount &&
-            !shouldStop.get() &&
-            duplicateAttempts < maxDuplicateAttempts
-        ) {
-            val ip = IpRangeParser.getRandomIpFromRanges(ranges, random)
-            if (ip == null) {
-                duplicateAttempts++
-                continue
-            }
-
-            if (EdgeNodeReporter.isBlockedIpOrSlash24(ip) || !testedIps.add(ip)) {
-                duplicateAttempts++
-                continue
-            }
-
-            candidateIps.add(ip)
-        }
-
-        return candidateIps
-    }
-
-    private suspend fun pingCandidates(
-        candidateIps: List<String>,
-        config: TestConfig,
-        onProgress: (TestProgress) -> Unit
-    ): List<Pair<String, TcpPingTest.PingResult>> {
-        if (candidateIps.isEmpty()) {
-            return emptyList()
-        }
-
-        val pingSemaphore = Semaphore(config.maxConcurrentPings.coerceAtLeast(1))
-        val startedPings = AtomicInteger(0)
-
-        return coroutineScope {
-            candidateIps.map { ip ->
-                async {
-                    if (shouldStop.get()) return@async null
-
-                    pingSemaphore.withPermit {
-                        if (shouldStop.get()) return@withPermit null
-
-                        val started = startedPings.incrementAndGet()
-                        onProgress(
-                            TestProgress(
-                                current = started,
-                                total = candidateIps.size,
-                                currentIp = ip,
-                                status = "正在 Ping 测试..."
-                            )
-                        )
-
-        val pingResult = TcpPingTest.ping(
-                            ip = ip,
-                            port = config.port,
-                            count = config.pingCount,
-                            timeoutMs = config.pingTimeout
-                        )
-
-                        if (pingResult.received == 0) {
-                            return@withPermit null
-                        }
-
-                        if (config.latencyLimit > 0 && pingResult.avgLatency > config.latencyLimit) {
-                            return@withPermit null
-                        }
-
-                        ip to pingResult
-                    }
-                }
-            }.awaitAll().filterNotNull()
-        }
-    }
-
     data class FunnelConfig(
-        val targetCount: Int = 100,
+        val targetCount: Int = 120,
         val pingCount: Int = 2,
-        val pingTimeout: Int = 1000,
-        val maxConcurrentPings: Int = 12,
+        val pingTimeout: Int = 1800,
+        val maxConcurrentPings: Int = 24,
         val maxConcurrentDownloads: Int = 6,
         val minSpeedMbps: Double = 1.0,
-        val enableHotChase: Boolean = false,
+        val enableHotChase: Boolean = true,
         val steadyBytes: Int = 1_000_000,
         val steadyTopN: Int = 14,
-        val stage1Only: Boolean = false
+        val stage1Only: Boolean = false,
+        val coloBucketCap: Int = 26,
+        val sinCap: Int = 3,
+        val maxPerSlash24: Int = 2,
+        val deDomain: String = "",
+        val usDomain: String = "",
+        val wsPath: String = "/ws",
+        val xhPath: String = "/xhttp",
+        val winnerSlash24Seeds: List<String> = emptyList(),
+        val coldExcludedSlash24: Set<String> = emptySet()
     )
+
+    private val isRunning = AtomicBoolean(false)
+    private val shouldStop = AtomicBoolean(false)
 
     private data class FunnelItem(
         val ip: String,
@@ -458,29 +64,38 @@ class SpeedTestEngine {
         val packetLoss: Double,
         val avgLatency: Double,
         var regionCode: String = "",
+        var region: String = "DE",
         var speedMbps: Double = 0.0,
-        var stalledSteady: Boolean = false
+        var stalledSteady: Boolean = false,
+        var dualPortVerified: Boolean = false,
+        var rtt443: Double = 0.0,
+        var rtt8443: Double = 0.0,
+        var sourceTag: String = ""
     ) {
         fun toResult(): SpeedTestResult = SpeedTestResult(
             ipAddress = ip,
             packetsSent = sent,
             packetsReceived = received,
             packetLoss = packetLoss,
-            avgLatency = avgLatency,
-            downloadSpeed = kotlin.math.round((speedMbps / 8.0) * 100.0) / 100.0,
-            regionCode = regionCode.ifEmpty { "CF" }
+            avgLatency = round(avgLatency * 10.0) / 10.0,
+            downloadSpeed = round((speedMbps / 8.0) * 100.0) / 100.0,
+            regionCode = regionCode.ifEmpty { region },
+            dualPortVerified = dualPortVerified,
+            rtt443 = round(rtt443 * 10.0) / 10.0,
+            rtt8443 = round(rtt8443 * 10.0) / 10.0,
+            sourceTag = sourceTag
         )
     }
 
-    /**
-     * 四级漏斗测速引擎：
-     * Stage 1: 全量候选 TCP Ping（不按 RTT 截断）+ Colo 探测
-     * Stage 2: 全量存活 IP 300KB 轻量带宽摸底（含 IPv6）
-     * Stage 3a: Wi-Fi 条件下对 >=4M 活矿脉 /24 当场抽样追矿
-     * Stage 3b: Top 优胜 1MB/2MB 稳态复测 + 门槛二次淘汰
-     */
+    fun stopTest() {
+        shouldStop.set(true)
+    }
+
+    fun isRunning(): Boolean = isRunning.get()
+
     suspend fun startFunnelTest(
         seedIps: List<String>,
+        graveyardIps: List<String> = emptyList(),
         ipRanges: List<IpRangeParser.IpRange>,
         config: FunnelConfig,
         onProgress: (TestProgress) -> Unit,
@@ -494,74 +109,106 @@ class SpeedTestEngine {
         try {
             withContext(Dispatchers.IO) {
                 val random = Random()
+                val factory = EdgeNodeReporter.buildTrustAllSslFactory()
                 val testedIps = LinkedHashSet<String>()
+                val cloudSeedSet = HashSet<String>()
+                val graveyardSet = HashSet<String>()
                 val candidateIps = mutableListOf<String>()
 
                 for (s in seedIps) {
                     val clean = s.trim()
                     if (clean.isNotEmpty() && !EdgeNodeReporter.isBlockedIpOrSlash24(clean) && testedIps.add(clean)) {
                         candidateIps.add(clean)
+                        cloudSeedSet.add(clean)
                     }
                 }
-                val remain = (config.targetCount - candidateIps.size).coerceAtLeast(0)
-                if (remain > 0 && ipRanges.isNotEmpty()) {
-                    candidateIps.addAll(
-                        collectCandidateIps(
-                            ipRanges = ipRanges,
-                            random = random,
-                            testedIps = testedIps,
-                            targetCount = remain,
-                            shouldStop = shouldStop
-                        )
-                    )
+                for (g in graveyardIps) {
+                    val clean = g.trim()
+                    if (clean.isNotEmpty() && !EdgeNodeReporter.isBlockedIpOrSlash24(clean) && testedIps.add(clean)) {
+                        candidateIps.add(clean)
+                        graveyardSet.add(clean)
+                    }
                 }
+
+                val v4Ranges = ipRanges.filter { !it.isIpv6 }
+                val v6Ranges = ipRanges.filter { it.isIpv6 }
+                val runtimeExcludedSlash24 = ConcurrentHashMap.newKeySet<String>().apply {
+                    addAll(IpRangeParser.normalizeBlockedSlash24(config.coldExcludedSlash24))
+                }
+
+                val remainV4 = (config.targetCount - candidateIps.count { !it.contains(":") }).coerceAtLeast(0)
+                val coldV4Ips = if (remainV4 > 0 && v4Ranges.isNotEmpty()) {
+                    IpRangeParser.sampleStratifiedSlash20(
+                        ranges = v4Ranges,
+                        count = remainV4,
+                        existingSet = testedIps,
+                        blockedSlash24 = runtimeExcludedSlash24,
+                        random = random
+                    )
+                } else emptyList()
+
+                val coldV6Target = if (v6Ranges.isNotEmpty()) (config.targetCount / 8).coerceIn(6, 16) else 0
+                val coldV6Ips = if (coldV6Target > 0) {
+                    sampleV6Ranges(v6Ranges, random, testedIps, coldV6Target)
+                } else emptyList()
+
+                val coldScanSet = HashSet<String>().apply {
+                    addAll(coldV4Ips)
+                    addAll(coldV6Ips)
+                }
+                candidateIps.addAll(coldV4Ips)
+                candidateIps.addAll(coldV6Ips)
 
                 if (candidateIps.isEmpty()) return@withContext
 
-                // Stage 1: TCP Ping + Colo 探测（不按 RTT 截断）
-                onProgress(TestProgress(0, candidateIps.size, "", "第 1 级：存活性与延迟探测 (0/${candidateIps.size})..."))
-                val pingSem = Semaphore(config.maxConcurrentPings.coerceAtLeast(1))
+                // Stage 1: 高并发 0% 丢包轻握手 + Colo 识别
+                val pingTries = config.pingCount.coerceIn(1, 3)
+                onProgress(TestProgress(0, candidateIps.size, "", "第 1 级：0% 丢包海选 & Colo 识别 (0/${candidateIps.size})..."))
+                val pingSem = Semaphore(config.maxConcurrentPings.coerceIn(8, 36))
                 val pingDone = AtomicInteger(0)
-                val alivePairs = coroutineScope {
+                val aliveItems = coroutineScope {
                     candidateIps.map { ip ->
                         async {
                             if (shouldStop.get()) return@async null
                             pingSem.withPermit {
                                 if (shouldStop.get()) return@withPermit null
-                                val pr = TcpPingTest.ping(ip = ip, port = 443, count = config.pingCount, timeoutMs = config.pingTimeout)
-                                val done = pingDone.incrementAndGet()
-                                onProgress(TestProgress(done, candidateIps.size, ip, "第 1 级：存活性探测 ($done/${candidateIps.size})..."))
-                                if (pr.received > 0) ip to pr else null
-                            }
-                        }
-                    }.awaitAll().filterNotNull()
-                }
-
-                if (alivePairs.isEmpty() || shouldStop.get()) return@withContext
-
-                // 并发探测 Colo（不按 RTT 截断）
-                val coloSem = Semaphore(12)
-                val coloDone = AtomicInteger(0)
-                val aliveItems = coroutineScope {
-                    alivePairs.map { (ip, pr) ->
-                        async {
-                            if (shouldStop.get()) return@async null
-                            coloSem.withPermit {
-                                val colo = CloudflareTrace.getRegionCode(ip)
-                                val done = coloDone.incrementAndGet()
-                                onProgress(TestProgress(done, alivePairs.size, ip, "第 1 级：节点地区识别 ($done/${alivePairs.size})..."))
-                                FunnelItem(
+                                val zr = CloudflareTrace.probeZeroLoss(
                                     ip = ip,
-                                    sent = pr.sent,
-                                    received = pr.received,
-                                    packetLoss = pr.packetLoss,
-                                    avgLatency = pr.avgLatency,
-                                    regionCode = colo
+                                    sslFactory = factory,
+                                    tries = pingTries,
+                                    timeoutMs = config.pingTimeout
                                 )
+                                val done = pingDone.incrementAndGet()
+                                onProgress(TestProgress(done, candidateIps.size, ip, "第 1 级：0% 丢包海选 ($done/${candidateIps.size})..."))
+                                if (zr.ok) {
+                                    val tag = when (ip) {
+                                        in graveyardSet -> "复活"
+                                        in cloudSeedSet -> "云端"
+                                        else -> "冷门"
+                                    }
+                                    FunnelItem(
+                                        ip = ip,
+                                        sent = pingTries,
+                                        received = pingTries,
+                                        packetLoss = 0.0,
+                                        avgLatency = zr.avgRttMs,
+                                        regionCode = zr.colo,
+                                        region = zr.region,
+                                        sourceTag = tag
+                                    )
+                                } else {
+                                    if (zr.reason == "cf_1034") {
+                                        val p24 = IpRangeParser.ipToSlash24Prefix(ip)
+                                        if (p24.isNotEmpty()) runtimeExcludedSlash24.add(p24)
+                                    }
+                                    null
+                                }
                             }
                         }
                     }.awaitAll().filterNotNull().sortedBy { it.avgLatency }.toMutableList()
                 }
+
+                if (aliveItems.isEmpty() || shouldStop.get()) return@withContext
 
                 onSnapshot(aliveItems.map { it.toResult() })
                 if (config.stage1Only || shouldStop.get()) {
@@ -569,77 +216,185 @@ class SpeedTestEngine {
                     return@withContext
                 }
 
-                // Stage 2: 全量 300KB 轻量带宽摸底
-                val factory = EdgeNodeReporter.buildTrustAllSslFactory()
-                val v4Items = aliveItems.filter { !it.ip.contains(":") }.toMutableList()
-                val v6Items = aliveItems.filter { it.ip.contains(":") }.toMutableList()
-                val stage2Targets = v4Items + v6Items
-                val dlSem = Semaphore(config.maxConcurrentDownloads.coerceAtLeast(1))
-                val s2Done = AtomicInteger(0)
+                // Stage 2: Colo 分桶配额（抑制 SIN、保障 DE/US）+ IPv6 独立通道
+                val rawV4Alive = aliveItems.filter { !it.ip.contains(":") }
+                val v6Alive = aliveItems.filter { it.ip.contains(":") }.take(6).toMutableList()
+                val v4Lookup = rawV4Alive.associateBy { it.ip }
+                val bucketedV4 = EdgeNodeReporter.selectColoBucketedCandidates(
+                    items = rawV4Alive.map {
+                        EdgeNodeReporter.ColoCandidate(it.ip, it.avgLatency, it.regionCode, it.region)
+                    },
+                    maxTotal = config.coloBucketCap,
+                    sinCap = config.sinCap,
+                    maxPerSlash24 = config.maxPerSlash24
+                ).mapNotNull { v4Lookup[it.ip] }.toMutableList()
 
-                coroutineScope {
-                    stage2Targets.map { item ->
-                        async {
-                            if (shouldStop.get()) return@async
-                            dlSem.withPermit {
-                                if (shouldStop.get()) return@withPermit
-                                item.speedMbps = EdgeNodeReporter.probeCfSpeedBytes(factory, item.ip, sizeBytes = 300_000, timeoutMs = 5500)
-                                val done = s2Done.incrementAndGet()
-                                onProgress(TestProgress(done, stage2Targets.size, item.ip, "第 2 级：300KB 摸底 ($done/${stage2Targets.size})..."))
+                // 双端口校验 (443 WS + 8443 XHTTP) —— 仅当已配置私有域名时执行
+                val hasDualPortCfg = config.deDomain.isNotBlank() || config.usDomain.isNotBlank()
+                val dualTargets = bucketedV4 + v6Alive
+                val stage2V4: MutableList<FunnelItem>
+                val stage2V6: MutableList<FunnelItem>
+                if (hasDualPortCfg && dualTargets.isNotEmpty()) {
+                    val dpSem = Semaphore(10)
+                    val dpDone = AtomicInteger(0)
+                    onProgress(TestProgress(0, dualTargets.size, "", "第 2 级：443/8443 双端口校验 (0/${dualTargets.size})..."))
+                    coroutineScope {
+                        dualTargets.map { item ->
+                            async {
+                                if (shouldStop.get()) return@async
+                                dpSem.withPermit {
+                                    if (shouldStop.get()) return@withPermit
+                                    val outcome = EdgeNodeReporter.probeDualPort(
+                                        factory = factory,
+                                        ip = item.ip,
+                                        knownColo = item.regionCode,
+                                        deDomain = config.deDomain,
+                                        usDomain = config.usDomain,
+                                        wsPath = config.wsPath,
+                                        xhPath = config.xhPath
+                                    )
+                                    if (outcome.ok) {
+                                        item.dualPortVerified = true
+                                        item.rtt443 = outcome.rtt443
+                                        item.rtt8443 = outcome.rtt8443
+                                        if (outcome.colo.isNotEmpty()) item.regionCode = outcome.colo
+                                        item.region = outcome.region
+                                    } else if (outcome.reason == "cf_1034") {
+                                        val p24 = IpRangeParser.ipToSlash24Prefix(item.ip)
+                                        if (p24.isNotEmpty()) runtimeExcludedSlash24.add(p24)
+                                    }
+                                    val done = dpDone.incrementAndGet()
+                                    onProgress(TestProgress(done, dualTargets.size, item.ip, "第 2 级：双端口校验 ($done/${dualTargets.size})..."))
+                                }
                             }
-                        }
-                    }.awaitAll()
+                        }.awaitAll()
+                    }
+                    val v4Passed = bucketedV4.filter { it.dualPortVerified }
+                    stage2V4 = (if (v4Passed.isNotEmpty()) v4Passed else bucketedV4).toMutableList()
+                    val v6Passed = v6Alive.filter { it.dualPortVerified }
+                    stage2V6 = (if (v6Passed.isNotEmpty()) v6Passed else v6Alive).toMutableList()
+                } else {
+                    stage2V4 = bucketedV4
+                    stage2V6 = v6Alive
                 }
 
-                onSnapshot((v4Items + v6Items).sortedByDescending { it.speedMbps }.map { it.toResult() })
                 if (shouldStop.get()) {
-                    finalList.addAll((v4Items + v6Items).sortedByDescending { it.speedMbps }.map { it.toResult() })
+                    finalList.addAll((stage2V4 + stage2V6).map { it.toResult() })
                     return@withContext
                 }
 
-                // Stage 3a: Wi-Fi 模式下对 >= 4.0 Mbps 活矿脉 /24 当场追矿
-                if (config.enableHotChase && v4Items.isNotEmpty()) {
-                    val hotSeeds = v4Items.filter { it.speedMbps >= 4.0 }.sortedByDescending { it.speedMbps }
-                    val hotPrefixes = hotSeeds
-                        .map { EdgeNodeReporter.ipToSlash24Prefix(it.ip) }
-                        .filter { it.isNotEmpty() && !EdgeNodeReporter.isBlockedSlash24Prefix(it) }
-                        .distinct()
-                        .take(3)
-                    if (hotPrefixes.isNotEmpty()) {
-                        val chaseCidrs = IpRangeParser.parseIpFile(hotPrefixes.joinToString("\n") { "$it.0/24" })
-                        val chaseIps = sampleFromRanges(chaseCidrs, random, testedIps, (hotPrefixes.size * 4).coerceAtMost(12), shouldStop)
-                        if (chaseIps.isNotEmpty()) {
-                            onProgress(TestProgress(0, chaseIps.size, "", "第 3a 级：活矿脉 /24 追矿 (${chaseIps.size} 个)..."))
-                            val chaseAlive = coroutineScope {
-                                chaseIps.map { cip ->
-                                    async {
-                                        if (shouldStop.get()) return@async null
-                                        val pingPair = pingSem.withPermit {
-                                            if (shouldStop.get()) return@withPermit null
-                                            val pr = TcpPingTest.ping(ip = cip, port = 443, count = 2, timeoutMs = config.pingTimeout)
-                                            if (pr.received > 0) pr else null
-                                        } ?: return@async null
-                                        dlSem.withPermit {
-                                            if (shouldStop.get()) return@withPermit null
-                                            val colo = CloudflareTrace.getRegionCode(cip)
-                                            val spd = EdgeNodeReporter.probeCfSpeedBytes(factory, cip, sizeBytes = 300_000, timeoutMs = 5500)
-                                            FunnelItem(cip, pingPair.sent, pingPair.received, pingPair.packetLoss, pingPair.avgLatency, colo, spd)
-                                        }
-                                    }
-                                }.awaitAll().filterNotNull()
+                // Stage 2b: 300KB 轻量带宽摸底
+                val dlSem = Semaphore(config.maxConcurrentDownloads.coerceIn(2, 8))
+                val s2Targets = stage2V4 + stage2V6
+                val s2Done = AtomicInteger(0)
+                if (s2Targets.isNotEmpty()) {
+                    coroutineScope {
+                        s2Targets.map { item ->
+                            async {
+                                if (shouldStop.get()) return@async
+                                dlSem.withPermit {
+                                    if (shouldStop.get()) return@withPermit
+                                    item.speedMbps = EdgeNodeReporter.probeCfSpeedBytes(
+                                        factory, item.ip, sizeBytes = 300_000, timeoutMs = 5500
+                                    )
+                                    val done = s2Done.incrementAndGet()
+                                    onProgress(TestProgress(done, s2Targets.size, item.ip, "第 2 级：300KB 摸底 ($done/${s2Targets.size})..."))
+                                }
                             }
-                            v4Items.addAll(chaseAlive)
+                        }.awaitAll()
+                    }
+                }
+
+                onSnapshot((stage2V4 + stage2V6).sortedByDescending { it.speedMbps }.map { it.toResult() })
+                if (shouldStop.get()) {
+                    finalList.addAll((stage2V4 + stage2V6).sortedByDescending { it.speedMbps }.map { it.toResult() })
+                    return@withContext
+                }
+
+                // Stage 3a: 单轮赢家 /24 追矿（云端 e2e_winners + 本轮非 SIN 优胜）
+                if (config.enableHotChase) {
+                    val localWinners = stage2V4
+                        .filter { !it.regionCode.equals("SIN", ignoreCase = true) && it.speedMbps >= 2.5 }
+                        .sortedByDescending { it.speedMbps }
+                        .map { it.ip }
+                    val chaseSeedIps = (localWinners + config.winnerSlash24Seeds).distinct()
+                    val chaseIps = IpRangeParser.sampleNeighborIpsInSlash24(
+                        seedIps = chaseSeedIps,
+                        perNetCount = 5,
+                        maxNets = 3,
+                        existingSet = testedIps,
+                        blockedSlash24 = runtimeExcludedSlash24,
+                        random = random
+                    )
+                    if (chaseIps.isNotEmpty()) {
+                        onProgress(TestProgress(0, chaseIps.size, "", "第 3a 级：赢家 /24 扩扫 (${chaseIps.size} 个邻居)..."))
+                        val chaseDone = AtomicInteger(0)
+                        val chaseFound = coroutineScope {
+                            chaseIps.map { cip ->
+                                async {
+                                    if (shouldStop.get()) return@async null
+                                    val zr = pingSem.withPermit {
+                                        if (shouldStop.get()) return@withPermit null
+                                        CloudflareTrace.probeZeroLoss(cip, factory, tries = pingTries, timeoutMs = config.pingTimeout)
+                                    } ?: return@async null
+                                    if (!zr.ok) {
+                                        chaseDone.incrementAndGet()
+                                        return@async null
+                                    }
+                                    val item = FunnelItem(
+                                        ip = cip,
+                                        sent = pingTries,
+                                        received = pingTries,
+                                        packetLoss = 0.0,
+                                        avgLatency = zr.avgRttMs,
+                                        regionCode = zr.colo,
+                                        region = zr.region,
+                                        sourceTag = "追矿"
+                                    )
+                                    if (hasDualPortCfg) {
+                                        val outcome = EdgeNodeReporter.probeDualPort(
+                                            factory = factory,
+                                            ip = cip,
+                                            knownColo = zr.colo,
+                                            deDomain = config.deDomain,
+                                            usDomain = config.usDomain,
+                                            wsPath = config.wsPath,
+                                            xhPath = config.xhPath
+                                        )
+                                        if (!outcome.ok) {
+                                            chaseDone.incrementAndGet()
+                                            return@async null
+                                        }
+                                        item.dualPortVerified = true
+                                        item.rtt443 = outcome.rtt443
+                                        item.rtt8443 = outcome.rtt8443
+                                        if (outcome.colo.isNotEmpty()) item.regionCode = outcome.colo
+                                        item.region = outcome.region
+                                    }
+                                    item.speedMbps = dlSem.withPermit {
+                                        if (shouldStop.get()) 0.0 else EdgeNodeReporter.probeCfSpeedBytes(factory, cip, 300_000, 5500)
+                                    }
+                                    val done = chaseDone.incrementAndGet()
+                                    onProgress(TestProgress(done, chaseIps.size, cip, "第 3a 级：赢家 /24 扩扫 ($done/${chaseIps.size})..."))
+                                    item
+                                }
+                            }.awaitAll().filterNotNull()
                         }
+                        stage2V4.addAll(chaseFound)
                     }
                 }
 
                 if (shouldStop.get()) {
-                    finalList.addAll((v4Items + v6Items).sortedByDescending { it.speedMbps }.map { it.toResult() })
+                    finalList.addAll((stage2V4 + stage2V6).sortedByDescending { it.speedMbps }.map { it.toResult() })
                     return@withContext
                 }
 
-                // Stage 3b: 按门槛初筛 + Top 稳态 1MB/2MB 复测 + 门槛二次淘汰（同时保留全量已测候选供地区筛选与补测）
-                val v4Sorted = v4Items.sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
+                // Stage 3b: 1MB / 2MB 稳态复测 + 门槛排序
+                val v4Sorted = stage2V4.sortedWith(
+                    compareByDescending<FunnelItem> { it.dualPortVerified }
+                        .thenByDescending { it.speedMbps }
+                        .thenBy { it.avgLatency }
+                )
                 val minSpd = config.minSpeedMbps
                 val v4Candidates: List<FunnelItem>
                 val v4Tail: List<FunnelItem>
@@ -658,7 +413,11 @@ class SpeedTestEngine {
                 }
 
                 val steadyV4 = v4Candidates.take(config.steadyTopN.coerceIn(4, 24))
-                val v6Sorted = v6Items.sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
+                val v6Sorted = stage2V6.sortedWith(
+                    compareByDescending<FunnelItem> { it.dualPortVerified }
+                        .thenByDescending { it.speedMbps }
+                        .thenBy { it.avgLatency }
+                )
                 val steadyV6 = v6Sorted.take(4)
                 val steadyTargets = steadyV4 + steadyV6
                 val steadyLabel = if (config.steadyBytes >= 2_000_000) "2MB" else "1MB"
@@ -672,7 +431,9 @@ class SpeedTestEngine {
                                 if (shouldStop.get()) return@async
                                 s3Sem.withPermit {
                                     if (shouldStop.get()) return@withPermit
-                                    val sp2 = EdgeNodeReporter.probeCfSpeedBytes(factory, item.ip, sizeBytes = config.steadyBytes, timeoutMs = 10_000)
+                                    val sp2 = EdgeNodeReporter.probeCfSpeedBytes(
+                                        factory, item.ip, sizeBytes = config.steadyBytes, timeoutMs = 10_000
+                                    )
                                     if (sp2 > 0.0) {
                                         item.speedMbps = sp2
                                     } else {
@@ -686,13 +447,16 @@ class SpeedTestEngine {
                     }
                 }
 
-                // 二次淘汰：断流降权并置后，低于 minSpeedMbps 的淘汰项与 v4Tail 一并保留在列表尾部（全灭时保底留前 4 个）
                 val stalledV4 = steadyV4.filter { it.stalledSteady }.onEach { it.speedMbps = 0.0 }
                 val nonStalledV4 = steadyV4.filter { !it.stalledSteady }
                 val qualifiedV4: List<FunnelItem>
                 val droppedSteadyV4: List<FunnelItem>
                 if (nonStalledV4.isNotEmpty()) {
-                    val sortedNonStalled = nonStalledV4.sortedWith(compareByDescending<FunnelItem> { it.speedMbps }.thenBy { it.avgLatency })
+                    val sortedNonStalled = nonStalledV4.sortedWith(
+                        compareByDescending<FunnelItem> { it.dualPortVerified }
+                            .thenByDescending { it.speedMbps }
+                            .thenBy { it.avgLatency }
+                    )
                     if (minSpd > 0.0) {
                         val passed2 = sortedNonStalled.filter { it.speedMbps >= minSpd }
                         val low2 = sortedNonStalled.filter { it.speedMbps < minSpd }
@@ -728,8 +492,27 @@ class SpeedTestEngine {
         }
     }
 
+    private fun sampleV6Ranges(
+        ranges: List<IpRangeParser.IpRange>,
+        random: Random,
+        testedIps: MutableSet<String>,
+        targetCount: Int
+    ): List<String> {
+        val out = mutableListOf<String>()
+        var attempts = 0
+        val maxAttempts = (targetCount * 20).coerceAtLeast(80)
+        while (out.size < targetCount && !shouldStop.get() && attempts < maxAttempts) {
+            attempts++
+            val ip = IpRangeParser.getRandomIpFromRanges(ranges, random) ?: continue
+            if (!EdgeNodeReporter.isBlockedIpOrSlash24(ip) && testedIps.add(ip)) {
+                out.add(ip)
+            }
+        }
+        return out
+    }
+
     /**
-     * 对手动筛选/勾选的 IP 直接执行 300KB + 稳态 1MB 带宽复测
+     * 对手动筛选/勾选的 IP 直接执行 300KB + 稳态 1MB/2MB 带宽复测
      */
     suspend fun testSelectedBandwidth(
         selectedItems: List<SpeedTestResult>,
@@ -755,7 +538,7 @@ class SpeedTestEngine {
                                 val finalMbps = if (sp2 > 0.0) sp2 else sp1
                                 val curDone = done.incrementAndGet()
                                 onProgress(TestProgress(curDone, selectedItems.size, item.ipAddress, "选中 IP 带宽实测 ($curDone/${selectedItems.size})..."))
-                                item.copy(downloadSpeed = kotlin.math.round((finalMbps / 8.0) * 100.0) / 100.0)
+                                item.copy(downloadSpeed = round((finalMbps / 8.0) * 100.0) / 100.0)
                             }
                         }
                     }.awaitAll()

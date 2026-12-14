@@ -340,5 +340,145 @@ class IpRangeParser {
         fun isIpv6Address(ip: String): Boolean {
             return ip.contains(':')
         }
+
+        /**
+         * 提取 IPv4 的 /24 前缀（如 "104.18.12.34" -> "104.18.12"）
+         */
+        fun ipToSlash24Prefix(ip: String): String {
+            if (ip.isBlank() || ip.contains(':')) return ""
+            val parts = ip.trim().split('.')
+            return if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}" else ""
+        }
+
+        /**
+         * 将 "/24" CIDR 或完整 IP 集合归一化为 "a.b.c" 前缀集合
+         */
+        fun normalizeBlockedSlash24(items: Collection<String>): Set<String> {
+            val out = LinkedHashSet<String>()
+            for (raw in items) {
+                val clean = raw.trim().substringBefore('/')
+                val parts = clean.split('.')
+                if (parts.size >= 3) {
+                    out.add("${parts[0]}.${parts[1]}.${parts[2]}")
+                }
+            }
+            return out
+        }
+
+        /**
+         * 将较大的 IPv4 CIDR 网段按 /20 (4096 地址) 均匀切片；小于等于 /20 的段保持原样
+         */
+        fun splitV4RangesToSlash20(ranges: List<IpRange>): List<IpRange> {
+            val blocks = mutableListOf<IpRange>()
+            val blockSize = 4096L
+            for (range in ranges) {
+                if (range.isIpv6) continue
+                val startHost = range.startIp.toLong()
+                val endHost = range.endIp.toLong()
+                if (endHost < startHost) continue
+                val netStart = startHost - 1L
+                val bcastEnd = endHost + 1L
+                val total = bcastEnd - netStart + 1L
+                if (total <= blockSize) {
+                    blocks.add(range)
+                } else {
+                    var cursor = netStart
+                    while (cursor <= bcastEnd) {
+                        val blkEnd = minOf(bcastEnd, cursor + blockSize - 1L)
+                        val usableStart = cursor + 1L
+                        val usableEnd = blkEnd - 1L
+                        if (usableEnd >= usableStart) {
+                            blocks.add(
+                                IpRange(
+                                    startIp = BigInteger.valueOf(usableStart),
+                                    endIp = BigInteger.valueOf(usableEnd),
+                                    isIpv6 = false
+                                )
+                            )
+                        }
+                        cursor += blockSize
+                    }
+                }
+            }
+            return blocks
+        }
+
+        /**
+         * 按 /20 均匀分层抽样冷门 IPv4，硬性跳过 blockedSlash24（含公共源热点 /24 与封禁段）
+         */
+        fun sampleStratifiedSlash20(
+            ranges: List<IpRange>,
+            count: Int,
+            existingSet: MutableSet<String> = LinkedHashSet(),
+            blockedSlash24: Set<String> = emptySet(),
+            random: Random = this.random
+        ): List<String> {
+            if (count <= 0) return emptyList()
+            val blocks = splitV4RangesToSlash20(ranges).toMutableList()
+            if (blocks.isEmpty()) return emptyList()
+            blocks.shuffle(random)
+
+            val blockedPrefixes = normalizeBlockedSlash24(blockedSlash24)
+            val out = mutableListOf<String>()
+            val maxRounds = maxOf(3, (count / maxOf(1, blocks.size)) + 4)
+
+            for (roundIdx in 0 until maxRounds) {
+                for (block in blocks) {
+                    if (out.size >= count) break
+                    val span = block.endIp.toLong() - block.startIp.toLong() + 1L
+                    if (span <= 2L) continue
+                    for (attempt in 0 until 6) {
+                        val offset = (random.nextDouble() * span).toLong().coerceIn(0L, span - 1L)
+                        val ip = longToIp(block.startIp.toLong() + offset)
+                        val prefix = ipToSlash24Prefix(ip)
+                        if (blockedPrefixes.isNotEmpty() && prefix in blockedPrefixes) continue
+                        if (existingSet.add(ip)) {
+                            out.add(ip)
+                            break
+                        }
+                    }
+                }
+                if (out.size >= count) break
+            }
+            return out
+        }
+
+        /**
+         * 对赢家 IP 列表提取去重的 /24 网段，做单轮同段邻居抽样（跳过封禁或公共热点 /24）
+         */
+        fun sampleNeighborIpsInSlash24(
+            seedIps: List<String>,
+            perNetCount: Int = 5,
+            maxNets: Int = 3,
+            existingSet: MutableSet<String> = LinkedHashSet(),
+            blockedSlash24: Set<String> = emptySet(),
+            random: Random = this.random
+        ): List<String> {
+            if (seedIps.isEmpty() || perNetCount <= 0 || maxNets <= 0) return emptyList()
+            val blockedPrefixes = normalizeBlockedSlash24(blockedSlash24)
+            val targetPrefixes = mutableListOf<String>()
+            for (ip in seedIps) {
+                val p = ipToSlash24Prefix(ip)
+                if (p.isNotEmpty() && p !in blockedPrefixes && p !in targetPrefixes) {
+                    targetPrefixes.add(p)
+                    if (targetPrefixes.size >= maxNets) break
+                }
+            }
+            val out = mutableListOf<String>()
+            for (prefix in targetPrefixes) {
+                var picked = 0
+                var attempts = 0
+                while (picked < perNetCount && attempts < perNetCount * 12) {
+                    attempts++
+                    val host = 1 + random.nextInt(254)
+                    val candidate = "$prefix.$host"
+                    if (existingSet.add(candidate)) {
+                        out.add(candidate)
+                        picked++
+                    }
+                }
+            }
+            return out
+        }
     }
 }

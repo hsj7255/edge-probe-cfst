@@ -12,8 +12,12 @@ data class SpeedTestResult(
     val packetLoss: Double,         // 丢包率 (0.00 - 100.00)
     val avgLatency: Double,         // 平均延迟 (ms)
     val downloadSpeed: Double,      // 下载速度 (MB/s)
-    val regionCode: String,         // 地区码
-    val testTime: Long = System.currentTimeMillis()  // 测试时间戳
+    val regionCode: String,         // 地区码 (Colo)
+    val testTime: Long = System.currentTimeMillis(),  // 测试时间戳
+    val dualPortVerified: Boolean = false,           // 是否通过 443 WS + 8443 XHTTP 双端口校验
+    val rtt443: Double = 0.0,                        // 443 WS 握手往返延迟 (ms)
+    val rtt8443: Double = 0.0,                       // 8443 XHTTP 握手往返延迟 (ms)
+    val sourceTag: String = ""                       // 候选来源标记（冷门/云端/追矿/复活/兜底）
 ) : Comparable<SpeedTestResult> {
 
     val speedMbps: Double

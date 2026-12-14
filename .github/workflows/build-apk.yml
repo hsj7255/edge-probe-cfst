@@ -68,9 +68,9 @@ jobs:
           name: EdgeProbe CFST ${{ steps.meta.outputs.tag }}
           body: |
             EdgeProbe CFST ${{ steps.meta.outputs.tag }}
-            - 支持 App 内自动检查更新与进度条下载覆盖安装（固定签名）
-            - 支持一键批量勾选（全选/反选/≥门槛/≥2M高速/<250ms/Top10）
-            - 支持剪贴板一键导入配置 JSON，开源脱敏安全
+            - Phase B 冷门挖掘升级：公共热点 /24 补集硬排除 + CF /20 均匀分层 0% 丢包海选 + Colo 分桶配额 + 云端赢家 /24 单轮追矿
+            - 协议对齐：严守 edge_only 边界，保留原生 IPv6 豁免并按 20 IPv4 / 10 IPv6 自动分批上报
+            - 界面减负：合并冗余弹窗为主屏 1 行状态 + 一键优选 + PC 同款内联自定义筛选条
           files: dist/EdgeProbe-CFST-*.apk
           make_latest: true
           generate_release_notes: false
