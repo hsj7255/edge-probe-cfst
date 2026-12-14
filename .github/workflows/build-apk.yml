@@ -77,7 +77,8 @@ jobs:
           name: EdgeProbe CFST ${{ steps.meta.outputs.tag }}
           body: |
             EdgeProbe CFST ${{ steps.meta.outputs.tag }}
-            - 内置隔离 Xray-core (`libxray.so`) 端到端真代理 E2E 测速闭环：列表底部支持按需对勾选节点一键「🔬 本地 E2E」实测真实 TTFB 与吞吐量并转正上报
+            - 优选自动 E2E 开关：主屏筛选栏与设置弹窗均提供「🔬 自动E2E」开关（默认开启），一键优选后自动对标准预选节点（至多 20 个）跑本地 `libxray.so` 真代理 E2E 验真，排在自动上报前直接转正入库
+            - 内置隔离 Xray-core (`libxray.so`) 端到端真代理 E2E 测速闭环：列表底部也保留按需对勾选节点一键「🔬E2E」实测真实 TTFB 与吞吐量并转正上报
             - 新增「IPv6专题」挖矿预设：抽样 160 个 `/48` 冷门 IPv6（放开单轮配额至 24 颗），助力扩充云端 25 颗 IPv6 池
             - 协议对齐：严守 `edge_only` 边界（未做本地 E2E 的 IPv4 永不伪造 `e2e_verified`），鉴权后动态获取代理凭证，开源仓零明文密钥
           files: dist/EdgeProbe-CFST-*.apk

@@ -262,4 +262,40 @@ class PhaseBAlignmentTest {
         assertEquals(1280.0, arr.getJSONObject(0).getDouble("e2e_ttfb"), 0.1)
         assertFalse("edge_only entry must NOT report e2e_verified", arr.getJSONObject(1).has("e2e_verified"))
     }
+
+    @Test
+    fun `autoE2e defaults to true, exports in JSON, and caps preselected queue at 20`() {
+        val defaultCfg = EdgeNodeReporter.Config()
+        assertTrue("autoE2e should default to true", defaultCfg.autoE2e)
+
+        val exported = EdgeNodeReporter.exportConfigToJson(defaultCfg.copy(autoE2e = false))
+        assertTrue(exported.contains("\"auto_e2e\": false"))
+
+        val manyResults = (1..25).map { idx ->
+            SpeedTestResult(
+                ipAddress = "104.22.$idx.10",
+                avgLatency = 180.0 + idx,
+                downloadSpeed = 1.2, // 9.6 Mbps
+                regionCode = if (idx % 2 == 0) "FRA" else "LAX",
+                dualPortVerified = true
+            )
+        }
+        val smartSel = EdgeNodeReporter.selectBySmartFilter(
+            results = manyResults,
+            minMbps = 2.0,
+            maxLatencyMs = 2500,
+            maxPerSlash24 = 2,
+            excludeSin = true
+        )
+        assertEquals(25, smartSel.selected.size)
+
+        val targets = EdgeNodeReporter.selectAutoE2eTargets(smartSel)
+        assertEquals(EdgeNodeReporter.AUTO_E2E_MAX_COUNT, targets.size)
+        assertEquals("104.22.1.10", targets.first().ipAddress)
+
+        val emptyTargets = EdgeNodeReporter.selectAutoE2eTargets(
+            EdgeNodeReporter.SmartFilterSelection(emptyList(), 0, 0, 0)
+        )
+        assertTrue(emptyTargets.isEmpty())
+    }
 }

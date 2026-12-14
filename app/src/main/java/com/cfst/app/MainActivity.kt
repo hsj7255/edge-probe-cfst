@@ -230,6 +230,7 @@ fun SpeedTestApp(application: android.app.Application) {
                 },
                 onTestSelectedBandwidth = { viewModel.testSelectedBandwidth() },
                 onVerifySelectedE2e = { viewModel.verifySelectedE2e() },
+                onToggleAutoE2e = { viewModel.updateAutoE2e(!edgeConfig.autoE2e) },
                 onTestSingleIp = { ip -> viewModel.testSingleIpBandwidth(ip) },
                 onUploadSelected = { showUploadConfirm = true },
                 onToggleSort = { viewModel.updateSortByLatency(!sortByLatency) },
@@ -525,6 +526,7 @@ fun ColumnScope.ResultsWorkspace(
     onApplySmartFilter: (Double, Int, Int, Boolean) -> Unit,
     onTestSelectedBandwidth: () -> Unit,
     onVerifySelectedE2e: () -> Unit,
+    onToggleAutoE2e: () -> Unit,
     onTestSingleIp: (String) -> Unit,
     onUploadSelected: () -> Unit,
     onToggleSort: () -> Unit,
@@ -705,15 +707,29 @@ fun ColumnScope.ResultsWorkspace(
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                FilterChip(
-                                    selected = fltExcludeSin,
-                                    onClick = { fltExcludeSin = !fltExcludeSin },
-                                    enabled = !isTesting,
-                                    label = { Text("排除 SIN", fontSize = 11.sp, maxLines = 1) }
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilterChip(
+                                        selected = fltExcludeSin,
+                                        onClick = { fltExcludeSin = !fltExcludeSin },
+                                        enabled = !isTesting,
+                                        label = { Text("排除 SIN", fontSize = 11.sp, maxLines = 1) }
+                                    )
+                                    FilterChip(
+                                        selected = edgeConfig.autoE2e,
+                                        onClick = onToggleAutoE2e,
+                                        enabled = !isTesting,
+                                        label = { Text("🔬 自动E2E", fontSize = 11.sp, maxLines = 1) }
+                                    )
+                                }
                                 Button(
                                     onClick = {
                                         onApplySmartFilter(
@@ -724,7 +740,7 @@ fun ColumnScope.ResultsWorkspace(
                                         )
                                     },
                                     enabled = !isTesting,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                     modifier = Modifier.height(30.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1565C0))
                                 ) {
@@ -1081,6 +1097,7 @@ fun UnifiedSettingsDialog(
     var wsPath by remember(edgeConfig) { mutableStateOf(edgeConfig.wsPath) }
     var xhPath by remember(edgeConfig) { mutableStateOf(edgeConfig.xhPath) }
     var device by remember(edgeConfig) { mutableStateOf(edgeConfig.device) }
+    var autoE2e by remember(edgeConfig) { mutableStateOf(edgeConfig.autoE2e) }
     var autoUpload by remember(edgeConfig) { mutableStateOf(edgeConfig.autoUpload) }
     var flclashBypass by remember(edgeConfig) { mutableStateOf(edgeConfig.flclashBypassConfigured) }
     var maxV4Text by remember(edgeConfig) { mutableStateOf(edgeConfig.maxUploadV4.toString()) }
@@ -1106,6 +1123,7 @@ fun UnifiedSettingsDialog(
                 wsPath = wsPath,
                 xhPath = xhPath,
                 device = device,
+                autoE2e = autoE2e,
                 autoUpload = autoUpload,
                 maxUploadV4 = (maxV4Text.toIntOrNull() ?: 20).coerceIn(1, 60),
                 maxUploadV6 = (maxV6Text.toIntOrNull() ?: 10).coerceIn(0, 20),
@@ -1194,8 +1212,20 @@ fun UnifiedSettingsDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            Text("优选后自动 E2E 验真", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("仅对按标准预选节点跑 libxray（至多 20 个，真代理转正）", fontSize = 11.sp, color = Color.Gray)
+                        }
+                        Switch(checked = autoE2e, onCheckedChange = { autoE2e = it })
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("优选后自动分批上报", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("按 20 V4 / 10 V6 分批入库（维持 edge_only）", fontSize = 11.sp, color = Color.Gray)
+                            Text("按 20 V4 / 10 V6 分批入库（开启自动 E2E 时已验真节点直接转正）", fontSize = 11.sp, color = Color.Gray)
                         }
                         Switch(checked = autoUpload, onCheckedChange = { autoUpload = it })
                     }

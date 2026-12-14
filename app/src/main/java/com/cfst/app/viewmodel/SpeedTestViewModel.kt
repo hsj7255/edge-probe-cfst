@@ -389,6 +389,10 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         refreshEnvBanner()
     }
 
+    fun updateAutoE2e(enabled: Boolean) {
+        updateEdgeConfig(_edgeConfig.value.copy(autoE2e = enabled))
+    }
+
     fun importEdgeConfigJson(rawJson: String): Boolean {
         return try {
             val saved = EdgeNodeReporter.importConfigFromJson(application, rawJson)
@@ -576,9 +580,97 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         }
     }
 
+    private data class E2eBatchSummary(
+        val ran: Boolean,
+        val passed: Int,
+        val total: Int,
+        val stopped: Boolean,
+        val note: String
+    )
+
+    private suspend fun executeE2eVerificationBatch(
+        targets: List<SpeedTestResult>,
+        wsPathHint: String = "",
+        statusPrefix: String = "本地 E2E"
+    ): E2eBatchSummary {
+        var cfg = EdgeNodeReporter.loadConfig(application)
+        var wsPath = wsPathHint.ifBlank { cfg.wsPath }
+        if (cfg.proxyUuid.isBlank()) {
+            _statusMessage.value = "正在同步鉴权 proxy_uuid 与参数..."
+            val snap = EdgeNodeReporter.fetchCloudPoolSnapshot(application)
+            cfg = EdgeNodeReporter.loadConfig(application)
+            if (snap.wsPath.isNotBlank()) wsPath = snap.wsPath
+        }
+
+        if (cfg.proxyUuid.isBlank()) {
+            return E2eBatchSummary(
+                ran = false,
+                passed = 0,
+                total = targets.size,
+                stopped = false,
+                note = "未获取到 proxy_uuid，已保持 edge_only"
+            )
+        }
+        if (XrayE2eVerifier.resolveXrayBinary(application) == null) {
+            return E2eBatchSummary(
+                ran = false,
+                passed = 0,
+                total = targets.size,
+                stopped = false,
+                note = "当前设备架构未打包 libxray.so，已保持 edge_only"
+            )
+        }
+
+        val verifier = XrayE2eVerifier(
+            context = application,
+            proxyUuid = cfg.proxyUuid,
+            deDomain = cfg.deDomain,
+            usDomain = cfg.usDomain,
+            wsPath = wsPath
+        )
+
+        var passCount = 0
+        val total = targets.size
+        for ((idx, item) in targets.withIndex()) {
+            if (e2eStopFlag.get()) break
+            _progress.value = SpeedTestEngine.TestProgress(idx + 1, total, item.ipAddress, "$statusPrefix (${idx + 1}/$total)...")
+            _statusMessage.value = "🔬 $statusPrefix (${idx + 1}/$total): ${item.ipAddress}..."
+
+            val region = EdgeNodeReporter.resolveRegionForColo(item.regionCode)
+            val res = verifier.verifyViaLocalProxy(item.ipAddress, region, timeoutMs = 5500)
+            if (res.verified && res.e2eMbps > 0.0) {
+                passCount++
+                val updatedItem = item.copy(
+                    downloadSpeed = round((res.e2eMbps / 8.0) * 100.0) / 100.0,
+                    e2eVerified = true,
+                    e2eMbps = res.e2eMbps,
+                    e2eTtfbMs = res.e2eTtfbMs
+                )
+                _results.value = sortResultList(
+                    _results.value.map { if (it.ipAddress == item.ipAddress) updatedItem else it },
+                    _sortByLatency.value
+                )
+            } else {
+                val failedItem = item.copy(
+                    e2eVerified = false,
+                    e2eMbps = 0.0,
+                    e2eTtfbMs = res.e2eTtfbMs
+                )
+                _results.value = _results.value.map { if (it.ipAddress == item.ipAddress) failedItem else it }
+            }
+        }
+        val stopped = e2eStopFlag.get()
+        val note = if (stopped) {
+            "已中止本地 E2E（已通过 $passCount 个）"
+        } else {
+            "本地 E2E $passCount/$total 通过"
+        }
+        return E2eBatchSummary(ran = true, passed = passCount, total = total, stopped = stopped, note = note)
+    }
+
     fun verifySelectedE2e() {
         if (_isTesting.value) return
-        val selected = _results.value.filter { it.ipAddress in _selectedIps.value }.take(20)
+        val selected = _results.value.filter { it.ipAddress in _selectedIps.value }.take(EdgeNodeReporter.AUTO_E2E_MAX_COUNT)
         if (selected.isEmpty()) {
             _statusMessage.value = "请先勾选要跑本地 E2E 的 IP"
             return
@@ -595,67 +687,11 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                     _statusMessage.value = check.errorMessage
                     return@launch
                 }
-
-                var cfg = EdgeNodeReporter.loadConfig(application)
-                var wsPath = cfg.wsPath
-                if (cfg.proxyUuid.isBlank()) {
-                    _statusMessage.value = "正在同步鉴权 proxy_uuid 与参数..."
-                    val snap = EdgeNodeReporter.fetchCloudPoolSnapshot(application)
-                    cfg = EdgeNodeReporter.loadConfig(application)
-                    if (snap.wsPath.isNotBlank()) wsPath = snap.wsPath
-                }
-
-                if (cfg.proxyUuid.isBlank()) {
-                    _statusMessage.value = "未获取到 proxy_uuid，请确认 EdgeNode 端点与密钥后刷新"
-                    return@launch
-                }
-                if (XrayE2eVerifier.resolveXrayBinary(application) == null) {
-                    _statusMessage.value = "当前设备架构未打包 libxray.so，已保持 edge_only 模式"
-                    return@launch
-                }
-
-                val verifier = XrayE2eVerifier(
-                    context = application,
-                    proxyUuid = cfg.proxyUuid,
-                    deDomain = cfg.deDomain,
-                    usDomain = cfg.usDomain,
-                    wsPath = wsPath
-                )
-
-                var passCount = 0
-                val total = selected.size
-                for ((idx, item) in selected.withIndex()) {
-                    if (e2eStopFlag.get()) break
-                    _progress.value = SpeedTestEngine.TestProgress(idx + 1, total, item.ipAddress, "本地 E2E 验真 (${idx + 1}/$total)...")
-                    _statusMessage.value = "🔬 libxray 隔离 E2E 测速 (${idx + 1}/$total): ${item.ipAddress}..."
-
-                    val region = EdgeNodeReporter.resolveRegionForColo(item.regionCode)
-                    val res = verifier.verifyViaLocalProxy(item.ipAddress, region, timeoutMs = 5500)
-                    if (res.verified && res.e2eMbps > 0.0) {
-                        passCount++
-                        val updatedItem = item.copy(
-                            downloadSpeed = round((res.e2eMbps / 8.0) * 100.0) / 100.0,
-                            e2eVerified = true,
-                            e2eMbps = res.e2eMbps,
-                            e2eTtfbMs = res.e2eTtfbMs
-                        )
-                        _results.value = sortResultList(
-                            _results.value.map { if (it.ipAddress == item.ipAddress) updatedItem else it },
-                            _sortByLatency.value
-                        )
-                    } else {
-                        val failedItem = item.copy(
-                            e2eVerified = false,
-                            e2eMbps = 0.0,
-                            e2eTtfbMs = res.e2eTtfbMs
-                        )
-                        _results.value = _results.value.map { if (it.ipAddress == item.ipAddress) failedItem else it }
-                    }
-                }
-                _statusMessage.value = if (e2eStopFlag.get()) {
-                    "已中止本地 E2E（已通过 $passCount 个）"
+                val summary = executeE2eVerificationBatch(selected, statusPrefix = "libxray 隔离 E2E")
+                _statusMessage.value = if (summary.ran && !summary.stopped) {
+                    "${summary.note}（可直接点「上传」转正入库）"
                 } else {
-                    "本地 E2E 验真完成：$passCount/$total 通过（可直接点「上传」转正入库）"
+                    summary.note
                 }
             } catch (e: Exception) {
                 _statusMessage.value = "本地 E2E 异常：${e.message}"
@@ -953,6 +989,7 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
 
         viewModelScope.launch {
             _isTesting.value = true
+            e2eStopFlag.set(false)
             _results.value = emptyList()
             _selectedIps.value = emptySet()
             _coloFilter.value = "ALL"
@@ -1086,28 +1123,60 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
                                 .map { it.ipAddress }.toSet()
                         }
                         _selectedIps.value = preselect
-                        saveCurrentResultsToHistory()
                         refreshEnvBanner()
 
-                        if (!_stage1Only.value && sortedResults.isNotEmpty() && cfg.autoUpload) {
+                        val latestCfg = _edgeConfig.value
+                        val autoE2eTargets = if (!_stage1Only.value && sortedResults.isNotEmpty() && latestCfg.autoE2e) {
+                            EdgeNodeReporter.selectAutoE2eTargets(smartSel)
+                        } else {
+                            emptyList()
+                        }
+
+                        if (!_stage1Only.value && sortedResults.isNotEmpty() && (autoE2eTargets.isNotEmpty() || latestCfg.autoUpload)) {
                             viewModelScope.launch {
                                 try {
-                                    val reportMsg = EdgeNodeReporter.verifyAndReportBatch(application, sortedResults) { st ->
-                                        _statusMessage.value = st
+                                    var e2eNote = ""
+                                    var e2eStopped = false
+                                    if (autoE2eTargets.isNotEmpty()) {
+                                        val summary = executeE2eVerificationBatch(
+                                            targets = autoE2eTargets,
+                                            wsPathHint = cloudSnap.wsPath,
+                                            statusPrefix = "自动 E2E 验真"
+                                        )
+                                        e2eNote = summary.note
+                                        e2eStopped = summary.stopped
                                     }
-                                    _statusMessage.value = "优选完成 ${sortedResults.size} 个 [$dualLabel] | $reportMsg"
+                                    saveCurrentResultsToHistory()
+                                    val latestResults = _results.value
+                                    if (!e2eStopped && latestCfg.autoUpload) {
+                                        val reportMsg = EdgeNodeReporter.verifyAndReportBatch(application, latestResults) { st ->
+                                            _statusMessage.value = st
+                                        }
+                                        _statusMessage.value = buildList {
+                                            add("优选 ${latestResults.size} 个 [$dualLabel]")
+                                            if (e2eNote.isNotBlank()) add(e2eNote)
+                                            add(reportMsg)
+                                        }.joinToString(" | ")
+                                    } else {
+                                        _statusMessage.value = buildList {
+                                            add("优选完成 ${latestResults.size} 个，已预选 ${preselect.size} 个 (DE:${smartSel.deCount}/US:${smartSel.usCount})")
+                                            if (e2eNote.isNotBlank()) add(e2eNote)
+                                        }.joinToString(" | ")
+                                    }
                                 } catch (ex: Exception) {
-                                    _statusMessage.value = "优选 ${sortedResults.size} 个 | 自动上报失败: ${ex.message}"
+                                    _statusMessage.value = "优选 ${sortedResults.size} 个 | 后处理异常: ${ex.message}"
                                 } finally {
                                     _isTesting.value = false
                                 }
                             }
                         } else {
+                            saveCurrentResultsToHistory()
                             _isTesting.value = false
                             _statusMessage.value = if (_stage1Only.value) {
                                 "第 1 级完成 (${sortedResults.size} 存活)，可按 Colo 筛选后测带宽"
                             } else if (sortedResults.isNotEmpty()) {
-                                "优选完成 ${sortedResults.size} 个，已按标准预选 ${_selectedIps.value.size} 个 (DE:${smartSel.deCount}/US:${smartSel.usCount})"
+                                val extra = if (latestCfg.autoE2e && smartSel.selected.isEmpty()) "（无标准达标节点，已跳过自动 E2E）" else ""
+                                "优选完成 ${sortedResults.size} 个，已按标准预选 ${_selectedIps.value.size} 个 (DE:${smartSel.deCount}/US:${smartSel.usCount})$extra"
                             } else {
                                 "优选完成，未发现可用冷门 IP"
                             }

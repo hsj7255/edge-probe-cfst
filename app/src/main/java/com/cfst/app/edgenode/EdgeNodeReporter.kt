@@ -44,6 +44,7 @@ object EdgeNodeReporter {
     private const val KEY_AUTH_KEY = "auth_key"
     private const val KEY_DEVICE = "device"
     private const val KEY_AUTO_UPLOAD = "auto_upload"
+    private const val KEY_AUTO_E2E = "auto_e2e"
     private const val KEY_MAX_UPLOAD_V4 = "max_upload_v4"
     private const val KEY_MAX_UPLOAD_V6 = "max_upload_v6"
     private const val KEY_MIN_SPEED_MBPS = "min_speed_mbps"
@@ -56,6 +57,7 @@ object EdgeNodeReporter {
 
     const val WORKER_BATCH_V4 = 20
     const val WORKER_BATCH_V6 = 10
+    const val AUTO_E2E_MAX_COUNT = 20
 
     const val DEFAULT_REPORT_BASE = ""
     const val DEFAULT_AUTH_KEY = ""
@@ -177,6 +179,7 @@ object EdgeNodeReporter {
         val proxyUuid: String = "",
         val device: String = "mobile",
         val autoUpload: Boolean = false,
+        val autoE2e: Boolean = true,
         val maxUploadV4: Int = 20,
         val maxUploadV6: Int = 10,
         val minSpeedMbps: Double = 1.0,
@@ -258,6 +261,7 @@ object EdgeNodeReporter {
             proxyUuid = prefs.getString(KEY_PROXY_UUID, "")?.trim().orEmpty(),
             device = prefs.getString(KEY_DEVICE, "mobile")?.let { if (it == "tablet") "tablet" else "mobile" } ?: "mobile",
             autoUpload = prefs.getBoolean(KEY_AUTO_UPLOAD, false),
+            autoE2e = prefs.getBoolean(KEY_AUTO_E2E, true),
             maxUploadV4 = prefs.getInt(KEY_MAX_UPLOAD_V4, 20).coerceIn(1, 60),
             maxUploadV6 = prefs.getInt(KEY_MAX_UPLOAD_V6, 10).coerceIn(0, 20),
             minSpeedMbps = prefs.getFloat(KEY_MIN_SPEED_MBPS, 1.0f).toDouble().coerceAtLeast(0.0),
@@ -281,6 +285,7 @@ object EdgeNodeReporter {
             .putString(KEY_PROXY_UUID, cfg.proxyUuid.trim())
             .putString(KEY_DEVICE, if (cfg.device == "tablet") "tablet" else "mobile")
             .putBoolean(KEY_AUTO_UPLOAD, cfg.autoUpload)
+            .putBoolean(KEY_AUTO_E2E, cfg.autoE2e)
             .putInt(KEY_MAX_UPLOAD_V4, cfg.maxUploadV4.coerceIn(1, 60))
             .putInt(KEY_MAX_UPLOAD_V6, cfg.maxUploadV6.coerceIn(0, 20))
             .putFloat(KEY_MIN_SPEED_MBPS, cfg.minSpeedMbps.coerceAtLeast(0.0).toFloat())
@@ -304,6 +309,7 @@ object EdgeNodeReporter {
             if (cfg.proxyUuid.isNotBlank()) put("proxy_uuid", cfg.proxyUuid.trim())
             put("device", if (cfg.device == "tablet") "tablet" else "mobile")
             put("auto_upload", cfg.autoUpload)
+            put("auto_e2e", cfg.autoE2e)
             put("max_upload_v4", cfg.maxUploadV4.coerceIn(1, 60))
             put("max_upload_v6", cfg.maxUploadV6.coerceIn(0, 20))
             put("min_speed_mbps", cfg.minSpeedMbps.coerceAtLeast(0.0))
@@ -327,6 +333,7 @@ object EdgeNodeReporter {
             proxyUuid = if (obj.has("proxy_uuid")) obj.optString("proxy_uuid").trim() else cur.proxyUuid,
             device = if (obj.has("device")) (if (obj.optString("device") == "tablet") "tablet" else "mobile") else cur.device,
             autoUpload = if (obj.has("auto_upload")) obj.optBoolean("auto_upload", cur.autoUpload) else cur.autoUpload,
+            autoE2e = if (obj.has("auto_e2e")) obj.optBoolean("auto_e2e", cur.autoE2e) else cur.autoE2e,
             maxUploadV4 = if (obj.has("max_upload_v4")) obj.optInt("max_upload_v4", cur.maxUploadV4).coerceIn(1, 60) else cur.maxUploadV4,
             maxUploadV6 = if (obj.has("max_upload_v6")) obj.optInt("max_upload_v6", cur.maxUploadV6).coerceIn(0, 20) else cur.maxUploadV6,
             minSpeedMbps = if (obj.has("min_speed_mbps")) obj.optDouble("min_speed_mbps", cur.minSpeedMbps).coerceAtLeast(0.0) else cur.minSpeedMbps,
@@ -1083,6 +1090,17 @@ object EdgeNodeReporter {
             skippedSpeed = skippedSpeed,
             skippedLatency = skippedLatency
         )
+    }
+
+    /**
+     * 从智能标准预选结果中截取自动 E2E 队列（至多 maxCount 个）
+     */
+    fun selectAutoE2eTargets(
+        smartSelection: SmartFilterSelection,
+        maxCount: Int = AUTO_E2E_MAX_COUNT
+    ): List<SpeedTestResult> {
+        if (maxCount <= 0 || smartSelection.selected.isEmpty()) return emptyList()
+        return smartSelection.selected.take(maxCount)
     }
 
     /**
