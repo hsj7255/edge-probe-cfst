@@ -1190,6 +1190,77 @@ class SpeedTestViewModel(private val application: Application) : ViewModel() {
         }
     }
 
+    fun startCloudFullRetest() {
+        if (_isTesting.value) return
+        viewModelScope.launch {
+            _isTesting.value = true
+            e2eStopFlag.set(false)
+            _results.value = emptyList()
+            _selectedIps.value = emptySet()
+            _coloFilter.value = "ALL"
+            try {
+                val cfg = _edgeConfig.value
+                _statusMessage.value = "1s 防呆自检：校验物理直连出口..."
+                val check = withContext(Dispatchers.IO) {
+                    EdgeNodeReporter.verifyDirectConnection(application, cfg)
+                }
+                if (!check.ok) {
+                    _statusMessage.value = check.errorMessage
+                    return@launch
+                }
+
+                val (cloudResults, summary) = EdgeNodeReporter.runCloudPoolProbe(
+                    context = application,
+                    scope = "full",
+                    skipAutoUpload = cfg.autoE2e,
+                    onProgress = { cur, total, ip, msg ->
+                        _progress.value = SpeedTestEngine.TestProgress(cur, total, ip, msg)
+                        _statusMessage.value = msg
+                    }
+                )
+                val sorted = sortResultList(cloudResults, _sortByLatency.value)
+                _results.value = sorted
+
+                val smartSel = EdgeNodeReporter.selectBySmartFilter(
+                    results = sorted,
+                    minMbps = cfg.filterMinSpeedMbps,
+                    maxLatencyMs = cfg.filterMaxLatencyMs,
+                    maxPerSlash24 = cfg.filterMaxPerSlash24,
+                    excludeSin = cfg.filterExcludeSin
+                )
+                _selectedIps.value = if (smartSel.selected.isNotEmpty()) {
+                    smartSel.selected.map { it.ipAddress }.toSet()
+                } else {
+                    sorted.map { it.ipAddress }.toSet()
+                }
+
+                var e2eNote = ""
+                var e2eStopped = false
+                if (cfg.autoE2e && sorted.isNotEmpty()) {
+                    val targets = EdgeNodeReporter.selectAutoE2eTargets(smartSel)
+                        .ifEmpty { sorted.filter { !it.ipAddress.contains(":") }.take(EdgeNodeReporter.AUTO_E2E_MAX_COUNT) }
+                    if (targets.isNotEmpty()) {
+                        val e2eSummary = executeE2eVerificationBatch(targets, statusPrefix = "云端复测 E2E")
+                        e2eNote = e2eSummary.note
+                        e2eStopped = e2eSummary.stopped
+                    }
+                }
+                saveCurrentResultsToHistory()
+                val latestCfg = _edgeConfig.value
+                val reportMsg = if (cfg.autoE2e && latestCfg.autoUpload && !e2eStopped && _results.value.isNotEmpty()) {
+                    EdgeNodeReporter.verifyAndReportBatch(application, _results.value) { st ->
+                        _statusMessage.value = st
+                    }
+                } else ""
+                _statusMessage.value = listOf(summary, e2eNote, reportMsg).filter { it.isNotBlank() }.joinToString(" | ")
+            } catch (e: Exception) {
+                _statusMessage.value = "云端复测失败：${e.message}"
+            } finally {
+                _isTesting.value = false
+            }
+        }
+    }
+
     fun stopTest() {
         e2eStopFlag.set(true)
         engine.stopTest()

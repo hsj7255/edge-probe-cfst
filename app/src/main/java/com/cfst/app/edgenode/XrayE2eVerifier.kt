@@ -91,18 +91,21 @@ class XrayE2eVerifier(
     }
 
     private fun measureDownloadViaSocks(port: Int, timeoutMs: Int): EdgeNodeReporter.E2eVerificationResult {
+        val maxTtfbMs = 4500L
+        val targetBytes = 4_500_000L
         val client = OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
-            .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-            .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-            .callTimeout((timeoutMs + 4500).toLong(), TimeUnit.MILLISECONDS)
+            .connectTimeout(maxTtfbMs.coerceAtMost(timeoutMs.toLong()), TimeUnit.MILLISECONDS)
+            .readTimeout(maxTtfbMs, TimeUnit.MILLISECONDS)
+            .callTimeout(14_000L, TimeUnit.MILLISECONDS)
             .build()
 
         val req = Request.Builder()
-            .url("https://speed.cloudflare.com/__down?bytes=2000000")
-            .header("User-Agent", "EdgeProbe-E2E/2.4")
+            .url("https://speed.cloudflare.com/__down?bytes=$targetBytes")
+            .header("User-Agent", "EdgeProbe-E2E/2.5")
             .build()
 
+        // 与 PC 端 _serial_adaptive_stream_on_port 对齐：TTFB<=4.5s, 3.5s>=3.0M 延至 4.5MB (上限 8.5s)
         val tStart = System.nanoTime()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -110,34 +113,79 @@ class XrayE2eVerifier(
             }
             val body = resp.body ?: return EdgeNodeReporter.E2eVerificationResult(verified = false, note = "empty_body")
             val stream = body.byteStream()
-            val buf = ByteArray(16384)
+            val buf = ByteArray(32768)
             var tFirstByte = 0L
             var totalBytes = 0L
-            val maxStreamWindowNs = 3_500_000_000L
+            var passedCp = false
+            var cpTimeNs = 0L
+            var cpBytes = 0L
+            var headMbps = 0.0
+            var cutAtCheckpoint = false
+            val checkpointNs = 3_500_000_000L
+            val maxDlNs = 8_500_000_000L
 
-            while (true) {
+            while (totalBytes < targetBytes) {
                 val n = stream.read(buf)
                 if (n <= 0) break
                 val now = System.nanoTime()
-                if (tFirstByte == 0L) tFirstByte = now
+                if (tFirstByte == 0L) {
+                    tFirstByte = now
+                    val firstTtfbMs = (tFirstByte - tStart) / 1_000_000.0
+                    if (firstTtfbMs > 4500.0) {
+                        return EdgeNodeReporter.E2eVerificationResult(
+                            verified = false,
+                            e2eTtfbMs = round(firstTtfbMs * 10.0) / 10.0,
+                            note = "cut_ttfb"
+                        )
+                    }
+                }
                 totalBytes += n
-                if (now - tFirstByte >= maxStreamWindowNs) break
+                val dlNs = now - tFirstByte
+                if (!passedCp && dlNs >= checkpointNs) {
+                    passedCp = true
+                    cpTimeNs = now
+                    cpBytes = totalBytes
+                    val dlSecCp = max(0.1, dlNs / 1_000_000_000.0)
+                    headMbps = (cpBytes * 8.0) / (dlSecCp * 1_000_000.0)
+                    if (headMbps < 3.0) {
+                        cutAtCheckpoint = true
+                        break
+                    }
+                }
+                if (dlNs >= maxDlNs) break
             }
 
-            if (tFirstByte == 0L || totalBytes < 65_536L) {
-                return EdgeNodeReporter.E2eVerificationResult(verified = false, note = "gate_64kb_fail")
+            if (tFirstByte == 0L || totalBytes < 32_768L) {
+                return EdgeNodeReporter.E2eVerificationResult(verified = false, note = "gate_32kb_fail")
             }
+            val endNs = System.nanoTime()
             val ttfbMs = round(((tFirstByte - tStart) / 1_000_000.0) * 10.0) / 10.0
-            val dlSec = max(0.35, (System.nanoTime() - tFirstByte) / 1_000_000_000.0)
-            val mbps = round(((totalBytes * 8.0) / (dlSec * 1_000_000.0)) * 100.0) / 100.0
+            val totalDlSec = max(0.05, (endNs - tFirstByte) / 1_000_000_000.0)
+            val overallMbps = (totalBytes * 8.0) / (totalDlSec * 1_000_000.0)
+            val tailMbps = when {
+                !passedCp -> overallMbps
+                cutAtCheckpoint -> headMbps
+                else -> {
+                    val tailSec = (endNs - cpTimeNs) / 1_000_000_000.0
+                    val tailBytes = totalBytes - cpBytes
+                    if (tailSec >= 0.25 && tailBytes > 0L) (tailBytes * 8.0) / (tailSec * 1_000_000.0) else overallMbps
+                }
+            }
+            val mbps = round((0.45 * tailMbps + 0.55 * overallMbps) * 100.0) / 100.0
             if (ttfbMs > 4500.0 || mbps <= 0.0) {
                 return EdgeNodeReporter.E2eVerificationResult(verified = false, e2eMbps = mbps, e2eTtfbMs = ttfbMs, note = "ttfb_or_speed_fail")
+            }
+            val tag = when {
+                !passedCp && totalBytes >= 4_000_000L -> "FULL-4.5M"
+                !passedCp -> "EOF-SHORT"
+                cutAtCheckpoint -> "CUT-3.5s"
+                else -> "EXT-4M"
             }
             return EdgeNodeReporter.E2eVerificationResult(
                 verified = true,
                 e2eMbps = mbps,
                 e2eTtfbMs = ttfbMs,
-                note = "xray_e2e_ok"
+                note = "xray_e2e_ok:$tag"
             )
         }
     }

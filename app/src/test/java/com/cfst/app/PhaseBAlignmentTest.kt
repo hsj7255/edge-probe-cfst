@@ -301,4 +301,14 @@ class PhaseBAlignmentTest {
         )
         assertTrue(emptyTargets.isEmpty())
     }
+
+    @Test
+    fun `findHttpBodyOffset skips HTTP headers accurately`() {
+        val raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".toByteArray(Charsets.US_ASCII)
+        val offset = EdgeNodeReporter.findHttpBodyOffset(raw, raw.size)
+        assertEquals("hello", String(raw, offset, raw.size - offset, Charsets.US_ASCII))
+
+        val partial = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n".toByteArray(Charsets.US_ASCII)
+        assertEquals(-1, EdgeNodeReporter.findHttpBodyOffset(partial, partial.size))
+    }
 }

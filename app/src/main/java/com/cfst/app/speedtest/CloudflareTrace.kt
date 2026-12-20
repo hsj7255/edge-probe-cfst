@@ -56,7 +56,7 @@ object CloudflareTrace {
     fun probeZeroLoss(
         ip: String,
         sslFactory: SSLSocketFactory,
-        tries: Int = 2,
+        tries: Int = 3,
         timeoutMs: Int = 1800
     ): ZeroLossResult {
         val safeTries = tries.coerceAtLeast(1)

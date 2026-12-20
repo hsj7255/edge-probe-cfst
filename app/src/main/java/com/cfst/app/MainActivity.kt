@@ -185,6 +185,16 @@ fun SpeedTestApp(application: android.app.Application) {
                     )
                 }
 
+                if (!isTesting) {
+                    OutlinedButton(
+                        onClick = { viewModel.startCloudFullRetest() },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(42.dp)
+                    ) {
+                        Text("云端复测", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+
                 if (results.isNotEmpty() && !isTesting) {
                     OutlinedButton(
                         onClick = { viewModel.clearResults() },

@@ -707,6 +707,19 @@ object EdgeNodeReporter {
         return DualPortOutcome(ip = ip, ok = true, rtt443 = r443, rtt8443 = r8443, region = region, colo = colo)
     }
 
+    /**
+     * 查找 HTTP 响应头结束位置（\r\n\r\n），返回 body 起始下标；未找到返回 -1
+     */
+    internal fun findHttpBodyOffset(buf: ByteArray, length: Int): Int {
+        if (length < 4) return -1
+        for (i in 0..(length - 4)) {
+            if (buf[i] == 13.toByte() && buf[i + 1] == 10.toByte() && buf[i + 2] == 13.toByte() && buf[i + 3] == 10.toByte()) {
+                return i + 4
+            }
+        }
+        return -1
+    }
+
     fun probeCfSpeedBytes(factory: SSLSocketFactory, ip: String, sizeBytes: Int = 500_000, timeoutMs: Int = 6500): Double {
         return try {
             Socket().use { raw ->
@@ -717,22 +730,43 @@ object EdgeNodeReporter {
                     params.serverNames = listOf(SNIHostName("speed.cloudflare.com"))
                     ssl.sslParameters = params
                     ssl.startHandshake()
-                    val req = "GET /__down?bytes=$sizeBytes HTTP/1.1\r\nHost: speed.cloudflare.com\r\nUser-Agent: EdgeProbe-CFST/2.3\r\nConnection: close\r\n\r\n"
+                    val req = "GET /__down?bytes=$sizeBytes HTTP/1.1\r\nHost: speed.cloudflare.com\r\nUser-Agent: EdgeProbe-CFST/2.4\r\nConnection: close\r\n\r\n"
                     ssl.outputStream.write(req.toByteArray(StandardCharsets.US_ASCII))
                     ssl.outputStream.flush()
 
-                    val t0 = System.nanoTime()
-                    val deadlineNs = t0 + (timeoutMs.toLong() * 2L) * 1_000_000L
-                    var total = 0L
+                    // 与 PC 端 _probe_cf_speed_detail 对齐：严格跳过 HTTP 响应头后才计 body 字节与耗时
+                    var headerDone = false
+                    var tBody0 = 0L
+                    val tSend = System.nanoTime()
+                    val overallDeadlineNs = tSend + (timeoutMs.toLong() * 2L) * 1_000_000L
+                    var headerBuf = ByteArray(0)
+                    var bodyBytes = 0L
                     val buf = ByteArray(16384)
-                    while (System.nanoTime() < deadlineNs) {
+                    while (System.nanoTime() < overallDeadlineNs) {
                         val n = ssl.inputStream.read(buf)
                         if (n <= 0) break
-                        total += n
+                        if (!headerDone) {
+                            val merged = ByteArray(headerBuf.size + n)
+                            System.arraycopy(headerBuf, 0, merged, 0, headerBuf.size)
+                            System.arraycopy(buf, 0, merged, headerBuf.size, n)
+                            val bodyIdx = findHttpBodyOffset(merged, merged.size)
+                            if (bodyIdx >= 0) {
+                                headerDone = true
+                                tBody0 = System.nanoTime()
+                                bodyBytes += (merged.size - bodyIdx).toLong()
+                                headerBuf = ByteArray(0)
+                            } else {
+                                headerBuf = if (merged.size > 16384) merged.copyOfRange(merged.size - 16384, merged.size) else merged
+                            }
+                        } else {
+                            bodyBytes += n
+                            if (bodyBytes >= sizeBytes.toLong()) break
+                        }
                     }
-                    val dt = max(0.05, (System.nanoTime() - t0) / 1_000_000_000.0)
-                    val minValid = max(30_000L, (sizeBytes / 10L))
-                    if (total < minValid) 0.0 else round(((total * 8.0) / (dt * 1_000_000.0)) * 100.0) / 100.0
+                    val dtStart = if (tBody0 > 0L) tBody0 else tSend
+                    val dt = max(0.05, (System.nanoTime() - dtStart) / 1_000_000_000.0)
+                    val minValid = if (sizeBytes <= 500_000) 30_000L else 100_000L
+                    if (!headerDone || bodyBytes < minValid) 0.0 else round(((bodyBytes * 8.0) / (dt * 1_000_000.0)) * 100.0) / 100.0
                 }
             }
         } catch (_: Exception) {
@@ -745,15 +779,17 @@ object EdgeNodeReporter {
     /**
      * 拉取云端候选池、e2e_winners 与坟场待复测列表（失败时返回空快照，不阻塞主流程）
      */
-    suspend fun fetchCloudPoolSnapshot(context: Context): CloudPoolSnapshot = withContext(Dispatchers.IO) {
+    suspend fun fetchCloudPoolSnapshot(context: Context, scope: String = ""): CloudPoolSnapshot = withContext(Dispatchers.IO) {
         val cfg = loadConfig(context)
         if (cfg.reportBase.isBlank() || cfg.authKey.isBlank()) return@withContext CloudPoolSnapshot()
         return@withContext try {
-            val candUrl = URL("${cfg.reportBase}/candidates?key=${cfg.authKey}")
+            val cleanScope = scope.trim().lowercase(Locale.US)
+            val scopeQuery = if (cleanScope == "full" || cleanScope == "peak") "&scope=$cleanScope&limit=150" else ""
+            val candUrl = URL("${cfg.reportBase}/candidates?key=${cfg.authKey}$scopeQuery")
             val conn = candUrl.openConnection() as HttpURLConnection
             conn.connectTimeout = 6000
-            conn.readTimeout = 6000
-            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.4")
+            conn.readTimeout = 8000
+            conn.setRequestProperty("User-Agent", "EdgeProbe-CFST/2.5")
             val raw = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).readText()
             val json = JSONObject(raw)
 
@@ -1381,30 +1417,35 @@ object EdgeNodeReporter {
     }
 
     /**
-     * 云端池一键巡检模式：拉取 /candidates（含坟场复测池）-> 双端口 + 500KB 测速 -> 分批自动上报 -> 返回列表展示
+     * 云端池一键集中复测模式：拉取 /candidates?scope=full（默认全量主力池）-> 高并发双端口快检 -> 全量 300KB 摸底 -> 可选分批上报
      */
     suspend fun runCloudPoolProbe(
         context: Context,
+        scope: String = "full",
+        skipAutoUpload: Boolean = false,
         onProgress: (Int, Int, String, String) -> Unit
     ): Pair<List<SpeedTestResult>, String> = withContext(Dispatchers.IO) {
         val cfg = loadConfig(context)
         if (cfg.reportBase.isBlank() || cfg.authKey.isBlank()) {
             return@withContext emptyList<SpeedTestResult>() to "请先在配置中填写或粘贴导入上报端点与密钥"
         }
-        onProgress(0, 1, "", "正在拉取云端候选池 & 坟场待复测...")
+        val cleanScope = if (scope.equals("peak", ignoreCase = true)) "peak" else if (scope.equals("full", ignoreCase = true)) "full" else ""
+        onProgress(0, 1, "", if (cleanScope.isNotEmpty()) "正在拉取云端全量主力池 (scope=$cleanScope)..." else "正在拉取云端候选池 & 坟场待复测...")
 
-        val snap = fetchCloudPoolSnapshot(context)
+        val snap = fetchCloudPoolSnapshot(context, scope = cleanScope)
         val hasV6 = !cfg.ipv4OnlySaveData && hasPublicIpv6()
         val allIps = LinkedHashSet<String>()
         allIps.addAll(snap.ipv4)
         if (hasV6) allIps.addAll(snap.ipv6)
-        allIps.addAll(snap.graveyardRetry.filter { hasV6 || !it.contains(":") })
+        if (cleanScope.isEmpty()) {
+            allIps.addAll(snap.graveyardRetry.filter { hasV6 || !it.contains(":") })
+        }
 
         val ipList = allIps.toList()
         if (ipList.isEmpty()) return@withContext emptyList<SpeedTestResult>() to "云端候选池为空"
 
         val factory = createTrustAllSslFactory()
-        val sem = Semaphore(10)
+        val sem = Semaphore(16)
         var done = 0
         val outcomes = coroutineScope {
             ipList.map { ip ->
@@ -1419,7 +1460,7 @@ object EdgeNodeReporter {
                             xhPath = snap.xhPath
                         )
                         done++
-                        onProgress(done, ipList.size, ip, "云端池双端口探测 ($done/${ipList.size})...")
+                        onProgress(done, ipList.size, ip, "云端全量双端口快检 ($done/${ipList.size})...")
                         res
                     }
                 }
@@ -1430,17 +1471,18 @@ object EdgeNodeReporter {
         val v6Ok = outcomes.filter { it.ok && it.ip.contains(":") }.sortedBy { it.avgRtt }
         val failed = outcomes.filter { !it.ok }
 
-        val topForSpeed = v4Ok.take(12)
+        val topForSpeed = if (cleanScope.isNotEmpty()) v4Ok else v4Ok.take(12)
         if (topForSpeed.isNotEmpty()) {
-            val spdSem = Semaphore(6)
+            val spdSem = Semaphore(8)
             var spdDone = 0
+            val probeBytes = if (cleanScope.isNotEmpty()) 300_000 else 500_000
             coroutineScope {
                 topForSpeed.map { item ->
                     async {
                         spdSem.withPermit {
-                            item.speedMbps = probeCfSpeedBytes(factory, item.ip, sizeBytes = 500_000, timeoutMs = 5500)
+                            item.speedMbps = probeCfSpeedBytes(factory, item.ip, sizeBytes = probeBytes, timeoutMs = 5500)
                             spdDone++
-                            onProgress(spdDone, topForSpeed.size, item.ip, "Top IP 500KB 下载测速 ($spdDone/${topForSpeed.size})...")
+                            onProgress(spdDone, topForSpeed.size, item.ip, "云端存活 IP 带宽摸底 ($spdDone/${topForSpeed.size})...")
                         }
                     }
                 }.awaitAll()
@@ -1452,9 +1494,11 @@ object EdgeNodeReporter {
         val net = detectNetworkType(context)
         val detectedIsp = detectIsp(context)
         val isp = if (detectedIsp != "UNKNOWN") detectedIsp else lastVerifiedIsp
-        val respMsg = if (cfg.autoUpload) {
+        val respMsg = if (!skipAutoUpload && cfg.autoUpload) {
             onProgress(1, 1, "", "正在分批自动上报云端...")
             postReportInBatches(cfg, net, isp, filteredV4, v6Ok, failed, ipList.size, hasV6)
+        } else if (skipAutoUpload) {
+            "等待 E2E 复核"
         } else {
             "未开启自动上报"
         }
@@ -1471,7 +1515,7 @@ object EdgeNodeReporter {
                 dualPortVerified = true,
                 rtt443 = round(r.rtt443 * 10.0) / 10.0,
                 rtt8443 = round(r.rtt8443 * 10.0) / 10.0,
-                sourceTag = "云端"
+                sourceTag = if (cleanScope.isNotEmpty()) "全量复测" else "云端"
             )
         }
         val v6Tag = if (hasV6) "IPv4+IPv6" else "仅IPv4(无公网V6已跳过)"
